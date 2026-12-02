@@ -8,6 +8,7 @@ import {
   isKnownFlattenedTmdbShow,
   normalizeCinemetaVideosToSeasons,
   normalizeTmdbEpisodeGroupResponse,
+  recordDynamicSeasonStructure,
   resolveCanonicalAnimeEntry,
   selectCanonicalSeasonEpisodeGroup,
   shouldUseTmdbEpisodeGroupSplitting,
@@ -1144,12 +1145,29 @@ class TMDBClientService {
 
     // Normalização sistêmica de temporadas achatadas no TMDB (ex: animes com Episode Group tipo 6 "Seasons",
     // como Diários de uma Apotecária TMDB 220542, Solo Leveling 127532, Frieren 209867, Dandadan 240411)
+    let usedFlattenedNormalization = false;
     if (!isMovie && (shouldUseTmdbEpisodeGroupSplitting(data) || isKnownFlattenedTmdbShow(cleanIdForEra))) {
       const normalizedSeasons = await this.resolveNormalizedTvSeasons(cleanIdForEra, data);
       if (normalizedSeasons && normalizedSeasons.seasons.length > 0) {
         seasons = normalizedSeasons.seasons;
         seasonsCount = normalizedSeasons.seasons.length;
         formatted.seasonsCount = seasonsCount;
+        usedFlattenedNormalization = true;
+      }
+    }
+
+    // Registra dinamicamente os limites reais de episódios por temporada para TODAS as séries/animes multi-temporadas,
+    // permitindo que a continuidade (ex: S01E07 concluído -> S02E01) funcione sistemicamente sem hardcoding.
+    if (!isMovie && !usedFlattenedNormalization && Array.isArray(seasons) && seasons.length > 0 && /^\d+$/.test(cleanIdForEra)) {
+      const regularRanges = seasons
+        .filter((s: any) => Number.isInteger(Number(s?.season_number)) && Number(s.season_number) > 0 && Number(s?.episode_count) > 0)
+        .map((s: any) => ({
+          seasonNumber: Number(s.season_number),
+          episodeCount: Number(s.episode_count),
+          airDate: typeof s.air_date === 'string' ? s.air_date : undefined
+        }));
+      if (regularRanges.length > 0) {
+        recordDynamicSeasonStructure(cleanIdForEra, regularRanges, imdbId);
       }
     }
 
@@ -1253,19 +1271,20 @@ class TMDBClientService {
       return this.getDetails(fromTmdb.tmdbId, type, mediaFormat || fromTmdb.mediaFormat);
     }
 
-    // 2. Fallback completo para o Cinemeta Stremio Oficial
+    // 2. Fallback completo para o Cinemeta Stremio Oficial (normalizado: exclui Season 0, preserva air_date e evita lacunas artificiais)
     const stremioType = mediaFormat === 'movie' || (mediaFormat !== 'series' && type === ContentType.MOVIE) ? 'movie' : 'series';
     const cineMeta = await this.getCinemetaMeta(stremioType, imdbId);
     if (cineMeta) {
       const formatted = formatCinemetaItem(cineMeta);
       const cast = Array.isArray(cineMeta.cast) ? cineMeta.cast : (cineMeta.cast ? [cineMeta.cast] : []);
       const director = Array.isArray(cineMeta.director) ? cineMeta.director.join(', ') : cineMeta.director;
-      const seasonsList = cineMeta.videos ? Array.from(new Set(cineMeta.videos.map(v => v.season || 1))).sort((a, b) => a - b) : [1];
-      const seasons = seasonsList.map(sNum => ({
-        season_number: sNum,
-        episode_count: cineMeta.videos?.filter(v => (v.season || 1) === sNum).length || 1
-      }));
-      const seasonsCount = seasonsList.length > 0 ? Math.max(...seasonsList, 1) : 1;
+      const normalizedCine = Array.isArray(cineMeta.videos) && cineMeta.videos.length > 0
+        ? normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, { imdbId })
+        : null;
+      const seasons = normalizedCine?.seasons && normalizedCine.seasons.length > 0
+        ? normalizedCine.seasons
+        : [{ season_number: 1, episode_count: 1 }];
+      const seasonsCount = seasons.length;
       return {
         item: formatted,
         imdbId,
@@ -1387,17 +1406,37 @@ class TMDBClientService {
         }
 
         const data = await this.request(`/tv/${cleanId}/season/${seasonNumber}`, 9000);
-        const mapped = (data.episodes || []).map((ep: any) => ({
-          id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
-          season: seasonNumber,
-          number: ep.episode_number,
-          title: ep.name || `Episódio ${ep.episode_number}`,
-          description: ep.overview || 'Sinopse oficial deste episódio não informada.',
-          image: ep.still_path ? `${TMDB_IMAGE_BASE}${ep.still_path}` : '',
-          stillPath: ep.still_path,
-          airDate: ep.air_date,
-          releaseDate: ep.air_date
-        }));
+        const dedupedRawMap = new Map<number, any>();
+        for (const ep of (data.episodes || [])) {
+          const epNum = Number(ep?.episode_number);
+          if (!Number.isInteger(epNum) || epNum <= 0) continue;
+          const prev = dedupedRawMap.get(epNum);
+          if (!prev) {
+            dedupedRawMap.set(epNum, ep);
+          } else {
+            const scoreEp = (candidate: any) =>
+              (candidate?.still_path ? 3 : 0) +
+              (candidate?.overview && String(candidate.overview).trim().length > 10 ? 2 : 0) +
+              (candidate?.name && String(candidate.name).trim().length > 0 ? 1 : 0) +
+              (candidate?.air_date ? 1 : 0);
+            if (scoreEp(ep) > scoreEp(prev)) {
+              dedupedRawMap.set(epNum, ep);
+            }
+          }
+        }
+        const mapped = Array.from(dedupedRawMap.values())
+          .sort((a: any, b: any) => Number(a.episode_number) - Number(b.episode_number))
+          .map((ep: any) => ({
+            id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
+            season: seasonNumber,
+            number: Number(ep.episode_number),
+            title: ep.name || `Episódio ${ep.episode_number}`,
+            description: ep.overview || 'Sinopse oficial deste episódio não informada.',
+            image: ep.still_path ? `${TMDB_IMAGE_BASE}${ep.still_path}` : '',
+            stillPath: ep.still_path,
+            airDate: ep.air_date,
+            releaseDate: ep.air_date
+          }));
 
         // Proteção sistêmica para qualquer anime não mapeado cuja Season 1 no TMDB venha achatada (> 24 eps)
         if (seasonNumber === 1 && mapped.length >= 25 && !this.nonFlattenedShows.has(cleanId)) {
