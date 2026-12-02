@@ -9,6 +9,13 @@ import { sourceSelectionService } from '../selection/sourceSelectionService';
 import { isSourcePlayableHere } from './sourceReadiness';
 import { diagnosticService } from '../catalog/DiagnosticService';
 import { smartStreamOrchestrator } from '../stream-engine/smartStreamOrchestrator';
+import { animeSeasonMappingService } from '../anime/animeSeasonMappingService';
+import {
+  matchSplitAnimeSeasonEntry,
+  resolveCanonicalAnimeEntry,
+  resolveCanonicalEpisodeCoordinates,
+  stripSeasonSuffixFromTitle
+} from '../anime/animeSeasonNormalizer';
 
 export type VerificationDetailedState =
   | 'SOURCE_FOUND'
@@ -204,6 +211,20 @@ class SourceVerificationService {
     let resolvedImdbId = item.imdbId;
     let resolvedTmdbId = item.tmdbId;
 
+    // Resolução canônica imediata para animes com temporadas separadas (AniList/MAL/Kitsu -> TMDB canônico)
+    const canonicalAnimeMap = streamType !== 'movie'
+      ? animeSeasonMappingService.resolveAnimeTmdbIdentity(item)
+      : null;
+    const canonicalAnimeEntry = streamType !== 'movie'
+      ? resolveCanonicalAnimeEntry({ ...item, tmdbId: resolvedTmdbId || canonicalAnimeMap?.tmdbId, imdbId: resolvedImdbId || canonicalAnimeMap?.imdbId })
+      : null;
+    if (!resolvedTmdbId && canonicalAnimeMap?.tmdbId) {
+      resolvedTmdbId = canonicalAnimeMap.tmdbId;
+    }
+    if (!resolvedImdbId && (canonicalAnimeMap?.imdbId || canonicalAnimeEntry?.imdbId)) {
+      resolvedImdbId = canonicalAnimeMap?.imdbId || canonicalAnimeEntry?.imdbId;
+    }
+
     // Resolução canônica antecipada: se só temos TMDB ID ou título, busca IMDb ID imediatamente
     if (!resolvedImdbId && (resolvedTmdbId || item.id)) {
       try {
@@ -219,10 +240,12 @@ class SourceVerificationService {
     }
 
     // Resolução canônica de títulos alternativos (ex: "Em Busca de Jade" para "Pursuit of Jade")
-    const itemAlternateTitles: string[] = [
+    const itemAlternateTitles: string[] = Array.from(new Set([
       ...((item as any).alternateTitles || []),
-      ...((item as any).knownAliases || [])
-    ];
+      ...((item as any).knownAliases || []),
+      ...(canonicalAnimeEntry?.aliases || []),
+      ...(canonicalAnimeMap?.canonicalTitle ? [canonicalAnimeMap.canonicalTitle] : [])
+    ].filter(Boolean)));
     if (itemAlternateTitles.length <= 1 && (resolvedTmdbId || resolvedImdbId || item.id)) {
       try {
         const tId = resolvedTmdbId || (resolvedImdbId ? resolvedImdbId : item.id.replace(/^tmdb-?/i, ''));
@@ -235,6 +258,21 @@ class SourceVerificationService {
         }
       } catch {}
     }
+
+    const resolvedCoords = episode
+      ? resolveCanonicalEpisodeCoordinates(
+          { ...item, tmdbId: resolvedTmdbId || item.tmdbId, imdbId: resolvedImdbId || item.imdbId },
+          episode.season,
+          episode.episode
+        )
+      : undefined;
+    const enrichedEpisode = episode
+      ? {
+          season: episode.season,
+          episode: episode.episode,
+          absoluteEpisode: resolvedCoords?.absoluteNumber
+        }
+      : undefined;
 
     const targetPayload = {
       alternateTitles: itemAlternateTitles,
@@ -255,7 +293,7 @@ class SourceVerificationService {
       tmdbId: resolvedTmdbId || item.tmdbId,
       alternateTitles: itemAlternateTitles,
       knownAliases: itemAlternateTitles
-    }, episode);
+    }, enrichedEpisode);
 
 
 
@@ -411,10 +449,12 @@ class SourceVerificationService {
           if (deepImdb) resolvedImdbId = deepImdb;
         }
         if (!resolvedImdbId && targetTitle) {
-          const multi = await tmdbService.searchMulti(targetTitle);
+          const strippedTitle = streamType !== 'movie' ? stripSeasonSuffixFromTitle(targetTitle) : targetTitle;
+          const queryTitle = strippedTitle && strippedTitle.length >= 2 ? strippedTitle : targetTitle;
+          const multi = await tmdbService.searchMulti(queryTitle);
           if (multi && multi.length > 0) {
             const targetYear = item.year || 0;
-            const normTarget = canonicalIdentityService.normalizeTitle(targetTitle);
+            const normTarget = canonicalIdentityService.normalizeTitle(queryTitle);
             const typeMatches = multi.filter(r => {
               const rIsMovie = r.type === ContentType.MOVIE || r.mediaFormat === 'movie';
               return streamType === 'movie' ? rIsMovie : !rIsMovie;
@@ -423,7 +463,30 @@ class SourceVerificationService {
               const normTitle = canonicalIdentityService.normalizeTitle(r.title);
               const normOrig = r.originalTitle ? canonicalIdentityService.normalizeTitle(r.originalTitle) : '';
               const titleExact = normTitle === normTarget || normOrig === normTarget;
-              if (!titleExact) {
+              const splitMatch = streamType !== 'movie' && matchSplitAnimeSeasonEntry(
+                {
+                  tmdbId: r.tmdbId ? String(r.tmdbId) : undefined,
+                  imdbId: r.imdbId,
+                  title: r.title,
+                  originalTitle: r.originalTitle,
+                  year: r.year,
+                  type: r.type,
+                  mediaFormat: r.mediaFormat
+                },
+                {
+                  aniListId: item.aniListId,
+                  malId: item.malId,
+                  kitsuId: item.kitsuId,
+                  tmdbId: item.tmdbId ? String(item.tmdbId) : undefined,
+                  imdbId: item.imdbId,
+                  title: targetTitle,
+                  originalTitle: item.originalTitle,
+                  synonyms: itemAlternateTitles,
+                  mediaFormat: item.mediaFormat,
+                  year: item.year
+                }
+              ).isMatch;
+              if (!titleExact && !splitMatch) {
                 const tTokens = canonicalIdentityService.extractSignificantTokens(normTarget);
                 const rTokens = canonicalIdentityService.extractSignificantTokens(normTitle);
                 if (tTokens.length >= 2 && rTokens.length >= 2) {
@@ -433,8 +496,13 @@ class SourceVerificationService {
                   return false;
                 }
               }
-              if (targetYear > 0 && r.year && r.year > 0 && Math.abs(r.year - targetYear) > 1) {
-                return false;
+              if (targetYear > 0 && r.year && r.year > 0) {
+                const isSequelCandidate = splitMatch || strippedTitle !== targetTitle;
+                if (isSequelCandidate) {
+                  if (r.year > targetYear + 1) return false;
+                } else if (Math.abs(r.year - targetYear) > 1) {
+                  return false;
+                }
               }
               return true;
             });
@@ -451,13 +519,20 @@ class SourceVerificationService {
     }
 
     if (resolvedImdbId || resolvedTmdbId) {
+      const updatedCoords = episode
+        ? resolveCanonicalEpisodeCoordinates(
+            { ...item, tmdbId: resolvedTmdbId || item.tmdbId, imdbId: resolvedImdbId || item.imdbId },
+            episode.season,
+            episode.episode
+          )
+        : undefined;
       canonicalIdentity = canonicalIdentityService.buildIdentity({
         ...item,
         imdbId: resolvedImdbId || item.imdbId,
         tmdbId: resolvedTmdbId || item.tmdbId,
         alternateTitles: itemAlternateTitles,
         knownAliases: itemAlternateTitles
-      }, episode);
+      }, episode ? { season: episode.season, episode: episode.episode, absoluteEpisode: updatedCoords?.absoluteNumber } : undefined);
 
     }
 

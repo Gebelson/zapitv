@@ -73,8 +73,9 @@ export function getCanonicalKeysForItem(item: ContentItem): string[] {
     item.genres?.some(g => g.toLowerCase() === 'anime')
   );
 
-  const cat = isAnime ? 'anime' : (isMovie ? 'movie' : 'series');
-  const tmdbMediaType = isMovie ? 'movie' : 'tv';
+  const isSpecialAnime = !isMovie && isNonSeriesAnimeEntry(item);
+  const cat = isSpecialAnime ? 'special' : (isAnime ? 'anime' : (isMovie ? 'movie' : 'series'));
+  const tmdbMediaType = isSpecialAnime ? 'special' : (isMovie ? 'movie' : 'tv');
 
   // 3.5. Chaves Canônicas Unificadas para franquias de anime divididas por temporada entre AniList/Kitsu/TMDB
   // Isola estritamente filmes, OVAs, ONAs e especiais via isNonSeriesAnimeEntry

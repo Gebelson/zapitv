@@ -201,7 +201,29 @@ export class SeriesSeasonMappingService {
       return true;
     }
 
-    if (idStr.includes('doctor-who') || idStr.includes('57243') || idStr.includes('239770') || idStr.includes('121')) {
+    if (idStr.includes('doctor-who')) {
+      return true;
+    }
+
+    // Correspondência estrita por ID exato (nunca substring solta como "121" em "tmdb-1215" ou "anilist-12189")
+    const exactIdMatch = idStr.match(/^(?:(?:series|tv|tmdb|show)[-_:]*(?:tmdb[-_:]*)?)?(\d+)$/i);
+    if (exactIdMatch) {
+      const extracted = exactIdMatch[1];
+      if (
+        extracted === DOCTOR_WHO_CANONICAL.CLASSIC_1963.tmdbId ||
+        extracted === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId ||
+        extracted === DOCTOR_WHO_CANONICAL.ERA_2024.tmdbId
+      ) {
+        return true;
+      }
+    }
+
+    const exactImdbInId = idStr.match(/\b(tt\d{7,10})\b/i)?.[1]?.toLowerCase();
+    if (
+      exactImdbInId === DOCTOR_WHO_CANONICAL.CLASSIC_1963.imdbId ||
+      exactImdbInId === DOCTOR_WHO_CANONICAL.MODERN_2005.imdbId ||
+      exactImdbInId === DOCTOR_WHO_CANONICAL.ERA_2024.imdbId
+    ) {
       return true;
     }
 

@@ -1259,7 +1259,18 @@ var init_seriesSeasonMappingService = __esm({
         if (imdbStr === DOCTOR_WHO_CANONICAL.CLASSIC_1963.imdbId || imdbStr === DOCTOR_WHO_CANONICAL.MODERN_2005.imdbId || imdbStr === DOCTOR_WHO_CANONICAL.ERA_2024.imdbId) {
           return true;
         }
-        if (idStr.includes("doctor-who") || idStr.includes("57243") || idStr.includes("239770") || idStr.includes("121")) {
+        if (idStr.includes("doctor-who")) {
+          return true;
+        }
+        const exactIdMatch = idStr.match(/^(?:(?:series|tv|tmdb|show)[-_:]*(?:tmdb[-_:]*)?)?(\d+)$/i);
+        if (exactIdMatch) {
+          const extracted = exactIdMatch[1];
+          if (extracted === DOCTOR_WHO_CANONICAL.CLASSIC_1963.tmdbId || extracted === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId || extracted === DOCTOR_WHO_CANONICAL.ERA_2024.tmdbId) {
+            return true;
+          }
+        }
+        const exactImdbInId = idStr.match(/\b(tt\d{7,10})\b/i)?.[1]?.toLowerCase();
+        if (exactImdbInId === DOCTOR_WHO_CANONICAL.CLASSIC_1963.imdbId || exactImdbInId === DOCTOR_WHO_CANONICAL.MODERN_2005.imdbId || exactImdbInId === DOCTOR_WHO_CANONICAL.ERA_2024.imdbId) {
           return true;
         }
         return /\bdoctor\s*who\b/i.test(titleStr);
@@ -1729,14 +1740,14 @@ function resolveCanonicalAnimeEntry(input) {
 function isKnownFlattenedTmdbShow(tmdbId) {
   const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
   if (!clean2) return false;
-  if (dynamicSeasonStructures.has(clean2)) return true;
+  if (dynamicFlattenedTmdbShows.has(clean2)) return true;
   return VERIFIED_ANIME_FRANCHISES.some((f) => f.tmdbId === clean2 && Boolean(f.tmdbEpisodeGroupId));
 }
 function getPreferredEpisodeGroupId(tmdbId) {
   const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
   return VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean2)?.tmdbEpisodeGroupId;
 }
-function recordDynamicSeasonStructure(tmdbId, ranges, imdbId) {
+function recordDynamicSeasonStructure(tmdbId, ranges, imdbId, options) {
   const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
   if (!clean2 || !Array.isArray(ranges) || ranges.length === 0) return;
   const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean2);
@@ -1762,6 +1773,9 @@ function recordDynamicSeasonStructure(tmdbId, ranges, imdbId) {
   }
   const sorted = Array.from(mergedMap.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
   dynamicSeasonStructures.set(clean2, sorted);
+  if (options?.isFlattened) {
+    dynamicFlattenedTmdbShows.add(clean2);
+  }
   if (imdbId && /^tt\d+$/i.test(imdbId.trim())) {
     dynamicImdbToTmdb.set(imdbId.trim().toLowerCase(), clean2);
   }
@@ -1777,7 +1791,8 @@ function selectCanonicalSeasonEpisodeGroup(rawGroups, tmdbId) {
   }
   const type6 = rawGroups.filter((g) => g.type === 6 && (g.group_count || 0) >= 2 && (g.episode_count || 0) > 0);
   if (type6.length === 0) return null;
-  const namedSeasons = type6.find((g) => /\b(?:seasons?|temporadas?|tv)\b/i.test(g.name || ""));
+  const isSubdivisionGroup = (name) => /\b(?:cours?|parts?|partes?|arcs?|arcos?|split|blu-?ray|dvd|broadcast)\b/i.test(name || "");
+  const namedSeasons = type6.find((g) => /\b(?:seasons?|temporadas?)\b/i.test(g.name || "") && !isSubdivisionGroup(g.name)) || type6.find((g) => /\btv\b/i.test(g.name || "") && !isSubdivisionGroup(g.name)) || type6.find((g) => !isSubdivisionGroup(g.name)) || type6.find((g) => /\b(?:seasons?|temporadas?|tv)\b/i.test(g.name || ""));
   const chosen = namedSeasons || type6[0];
   return { id: chosen.id, name: chosen.name || "Seasons", type: 6 };
 }
@@ -1825,26 +1840,30 @@ function normalizeTmdbEpisodeGroupResponse(tmdbId, episodeGroupPayload, options)
   const episodesBySeason = {};
   const dynamicRanges = [];
   const seenAbsoluteNumbers = /* @__PURE__ */ new Set();
+  const groupedEpisodesBySeason = /* @__PURE__ */ new Map();
+  const seenRelativeBySeason = /* @__PURE__ */ new Map();
   let hasOngoingOrFutureEpisodes = false;
   let runningAbsolute = 1;
-  regularGroups.forEach((grp, idx) => {
+  let nextImplicitSeason = 1;
+  regularGroups.forEach((grp) => {
     const explicitNum = extractExplicitSeasonFromTitle(grp.name);
-    const seasonNumber = explicitNum && explicitNum > 0 ? explicitNum : idx + 1;
+    const seasonNumber = explicitNum && explicitNum > 0 ? explicitNum : nextImplicitSeason;
+    nextImplicitSeason = explicitNum && explicitNum > 0 ? Math.max(nextImplicitSeason, seasonNumber + 1) : seasonNumber + 1;
     const sortedRawEps = [...grp.episodes || []].filter((ep) => ep.season_number !== 0).sort((a, b) => {
       const orderA = typeof a.order === "number" ? a.order : a.episode_number ?? 9999;
       const orderB = typeof b.order === "number" ? b.order : b.episode_number ?? 9999;
       if (orderA !== orderB) return orderA - orderB;
       return (a.episode_number ?? 9999) - (b.episode_number ?? 9999);
     });
-    const normalizedEps = [];
-    const seenRelativeNumbers = /* @__PURE__ */ new Set();
-    sortedRawEps.forEach((rawEp, epIdx) => {
-      const relativeNumber = epIdx + 1;
-      if (seenRelativeNumbers.has(relativeNumber)) return;
+    const existingSeasonEps = groupedEpisodesBySeason.get(seasonNumber) || [];
+    const seenRelativeNumbers = seenRelativeBySeason.get(seasonNumber) || /* @__PURE__ */ new Set();
+    sortedRawEps.forEach((rawEp) => {
       const rawAbs = typeof rawEp.episode_number === "number" && rawEp.episode_number > 0 ? rawEp.episode_number : runningAbsolute;
       if (rawEp.season_number === 1 && seenAbsoluteNumbers.has(rawAbs)) {
         return;
       }
+      const relativeNumber = existingSeasonEps.length + 1;
+      if (seenRelativeNumbers.has(relativeNumber)) return;
       seenRelativeNumbers.add(relativeNumber);
       if (rawEp.season_number === 1) {
         seenAbsoluteNumbers.add(rawAbs);
@@ -1864,7 +1883,7 @@ function normalizeTmdbEpisodeGroupResponse(tmdbId, episodeGroupPayload, options)
       }
       const description = (rawEp.overview || "").trim() || (cineMatch?.overview || "").trim() || "Sinopse oficial deste epis\xF3dio n\xE3o informada.";
       const image = rawEp.still_path ? `${TMDB_IMAGE_BASE}${rawEp.still_path}` : cineMatch?.thumbnail || "";
-      normalizedEps.push({
+      existingSeasonEps.push({
         id: `ep-${cleanId}-${seasonNumber}-${relativeNumber}`,
         season: seasonNumber,
         number: relativeNumber,
@@ -1878,7 +1897,16 @@ function normalizeTmdbEpisodeGroupResponse(tmdbId, episodeGroupPayload, options)
       });
       runningAbsolute = Math.max(runningAbsolute + 1, rawAbs + 1);
     });
-    if (normalizedEps.length === 0) return;
+    if (existingSeasonEps.length > 0) {
+      groupedEpisodesBySeason.set(seasonNumber, existingSeasonEps);
+      seenRelativeBySeason.set(seasonNumber, seenRelativeNumbers);
+    }
+  });
+  const sortedSeasonNumbers = Array.from(groupedEpisodesBySeason.keys()).sort((a, b) => a - b);
+  const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === cleanId);
+  for (const seasonNumber of sortedSeasonNumbers) {
+    const normalizedEps = groupedEpisodesBySeason.get(seasonNumber) || [];
+    if (normalizedEps.length === 0) continue;
     const firstAirDate = normalizedEps.find((e) => e.airDate)?.airDate;
     const airedInSeason = normalizedEps.filter((e) => e.airDate && e.airDate <= todayStr).length;
     seasons.push({
@@ -1889,7 +1917,6 @@ function normalizeTmdbEpisodeGroupResponse(tmdbId, episodeGroupPayload, options)
     });
     episodesBySeason[seasonNumber] = normalizedEps;
     const absValues = normalizedEps.map((e) => e.absoluteNumber).filter((n) => typeof n === "number" && n > 0);
-    const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === cleanId);
     const verifiedSeason = verifiedFranchise?.seasons.find((s) => s.seasonNumber === seasonNumber);
     dynamicRanges.push({
       seasonNumber,
@@ -1902,10 +1929,10 @@ function normalizeTmdbEpisodeGroupResponse(tmdbId, episodeGroupPayload, options)
       aniListId: verifiedSeason?.aniListIds?.[0],
       malId: verifiedSeason?.malIds?.[0]
     });
-  });
+  }
   if (seasons.length < 2) return null;
   seasons.sort((a, b) => a.season_number - b.season_number);
-  recordDynamicSeasonStructure(cleanId, dynamicRanges, options?.imdbId);
+  recordDynamicSeasonStructure(cleanId, dynamicRanges, options?.imdbId, { isFlattened: true });
   return {
     tmdbId: cleanId,
     imdbId: options?.imdbId,
@@ -1980,7 +2007,7 @@ function sliceFlatEpisodesByCanonicalSeasons(tmdbId, flatEpisodes, options) {
     });
   }
   if (seasons.length === 0) return null;
-  recordDynamicSeasonStructure(cleanId, dynamicRanges, franchise.imdbId);
+  recordDynamicSeasonStructure(cleanId, dynamicRanges, franchise.imdbId, { isFlattened: true });
   return {
     tmdbId: cleanId,
     imdbId: franchise.imdbId,
@@ -2083,20 +2110,27 @@ function resolveCanonicalEpisodeCoordinates(itemOrIds, season, episode) {
   const s = Math.max(1, Math.floor(season));
   const e = Math.max(1, Math.floor(episode));
   const cleanTmdb = itemOrIds.tmdbId ? String(itemOrIds.tmdbId).trim().replace(/^tmdb-?/i, "") : itemOrIds.imdbId ? dynamicImdbToTmdb.get(itemOrIds.imdbId.trim().toLowerCase()) : void 0;
+  const buildCanonicalCoords = (seriesId, extra) => ({
+    canonicalSeriesId: seriesId,
+    canonicalEpisodeKey: `${seriesId}:s${s}:e${e}`,
+    season: s,
+    episode: e,
+    ...extra
+  });
+  const fallbackSeriesId = cleanTmdb ? `tmdb:${cleanTmdb}` : itemOrIds.imdbId ? `imdb:${itemOrIds.imdbId.trim().toLowerCase()}` : `item:${String(itemOrIds.id || "unknown").trim().toLowerCase()}`;
   if (cleanTmdb && dynamicSeasonStructures.has(cleanTmdb)) {
     const ranges = dynamicSeasonStructures.get(cleanTmdb);
     const range = ranges.find((r) => r.seasonNumber === s);
     if (range && typeof range.startAbsolute === "number") {
-      return {
-        season: s,
-        episode: e,
+      const verifiedForDynamic = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === cleanTmdb);
+      return buildCanonicalCoords(verifiedForDynamic?.canonicalSeriesId || `tmdb:${cleanTmdb}`, {
         absoluteNumber: range.startAbsolute + e - 1,
         tmdbId: cleanTmdb,
-        imdbId: itemOrIds.imdbId,
+        imdbId: itemOrIds.imdbId || verifiedForDynamic?.imdbId,
         kitsuId: range.kitsuId,
         aniListId: range.aniListId,
         malId: range.malId
-      };
+      });
     }
   }
   const verified = findVerifiedAnimeFranchise(itemOrIds);
@@ -2104,32 +2138,26 @@ function resolveCanonicalEpisodeCoordinates(itemOrIds, season, episode) {
     const { franchise } = verified;
     const seasonSpec = franchise.seasons.find((sn) => sn.seasonNumber === s);
     if (seasonSpec) {
-      return {
-        season: s,
-        episode: e,
+      return buildCanonicalCoords(franchise.canonicalSeriesId, {
         absoluteNumber: seasonSpec.startAbsolute + e - 1,
         tmdbId: franchise.tmdbId,
         imdbId: franchise.imdbId,
         kitsuId: seasonSpec.kitsuIds?.[0],
         aniListId: seasonSpec.aniListIds?.[0],
         malId: seasonSpec.malIds?.[0]
-      };
+      });
     }
-    return {
-      season: s,
-      episode: e,
+    return buildCanonicalCoords(franchise.canonicalSeriesId, {
       tmdbId: franchise.tmdbId,
       imdbId: franchise.imdbId
-    };
+    });
   }
-  return {
-    season: s,
-    episode: e,
+  return buildCanonicalCoords(fallbackSeriesId, {
     tmdbId: cleanTmdb,
     imdbId: itemOrIds.imdbId
-  };
+  });
 }
-var TMDB_IMAGE_BASE, APOTHECARY_DIARIES_CANONICAL, VERIFIED_ANIME_FRANCHISES, dynamicSeasonStructures, dynamicImdbToTmdb;
+var TMDB_IMAGE_BASE, APOTHECARY_DIARIES_CANONICAL, VERIFIED_ANIME_FRANCHISES, dynamicSeasonStructures, dynamicImdbToTmdb, dynamicFlattenedTmdbShows;
 var init_animeSeasonNormalizer = __esm({
   "src/core/anime/animeSeasonNormalizer.ts"() {
     init_types();
@@ -2247,6 +2275,7 @@ var init_animeSeasonNormalizer = __esm({
     ];
     dynamicSeasonStructures = /* @__PURE__ */ new Map();
     dynamicImdbToTmdb = /* @__PURE__ */ new Map();
+    dynamicFlattenedTmdbShows = /* @__PURE__ */ new Set();
   }
 });
 
@@ -3113,12 +3142,24 @@ var init_tmdbClient = __esm({
         }
         let seasonsCount = data.number_of_seasons || data.seasons?.length || 1;
         let seasons = Array.isArray(data.seasons) ? [...data.seasons] : void 0;
+        let usedFlattenedNormalization = false;
         if (!isMovie && (shouldUseTmdbEpisodeGroupSplitting(data) || isKnownFlattenedTmdbShow(cleanIdForEra))) {
           const normalizedSeasons = await this.resolveNormalizedTvSeasons(cleanIdForEra, data);
           if (normalizedSeasons && normalizedSeasons.seasons.length > 0) {
             seasons = normalizedSeasons.seasons;
             seasonsCount = normalizedSeasons.seasons.length;
             formatted.seasonsCount = seasonsCount;
+            usedFlattenedNormalization = true;
+          }
+        }
+        if (!isMovie && !usedFlattenedNormalization && Array.isArray(seasons) && seasons.length > 0 && /^\d+$/.test(cleanIdForEra)) {
+          const regularRanges = seasons.filter((s) => Number.isInteger(Number(s?.season_number)) && Number(s.season_number) > 0 && Number(s?.episode_count) > 0).map((s) => ({
+            seasonNumber: Number(s.season_number),
+            episodeCount: Number(s.episode_count),
+            airDate: typeof s.air_date === "string" ? s.air_date : void 0
+          }));
+          if (regularRanges.length > 0) {
+            recordDynamicSeasonStructure(cleanIdForEra, regularRanges, imdbId);
           }
         }
         if (cleanIdForEra === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId || formatted.imdbId === DOCTOR_WHO_CANONICAL.MODERN_2005.imdbId) {
@@ -3205,12 +3246,9 @@ var init_tmdbClient = __esm({
           const formatted = formatCinemetaItem(cineMeta);
           const cast = Array.isArray(cineMeta.cast) ? cineMeta.cast : cineMeta.cast ? [cineMeta.cast] : [];
           const director = Array.isArray(cineMeta.director) ? cineMeta.director.join(", ") : cineMeta.director;
-          const seasonsList = cineMeta.videos ? Array.from(new Set(cineMeta.videos.map((v) => v.season || 1))).sort((a, b) => a - b) : [1];
-          const seasons = seasonsList.map((sNum) => ({
-            season_number: sNum,
-            episode_count: cineMeta.videos?.filter((v) => (v.season || 1) === sNum).length || 1
-          }));
-          const seasonsCount = seasonsList.length > 0 ? Math.max(...seasonsList, 1) : 1;
+          const normalizedCine = Array.isArray(cineMeta.videos) && cineMeta.videos.length > 0 ? normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, { imdbId }) : null;
+          const seasons = normalizedCine?.seasons && normalizedCine.seasons.length > 0 ? normalizedCine.seasons : [{ season_number: 1, episode_count: 1 }];
+          const seasonsCount = seasons.length;
           return {
             item: formatted,
             imdbId,
@@ -3306,10 +3344,24 @@ var init_tmdbClient = __esm({
               }
             }
             const data = await this.request(`/tv/${cleanId}/season/${seasonNumber}`, 9e3);
-            const mapped = (data.episodes || []).map((ep) => ({
+            const dedupedRawMap = /* @__PURE__ */ new Map();
+            for (const ep of data.episodes || []) {
+              const epNum = Number(ep?.episode_number);
+              if (!Number.isInteger(epNum) || epNum <= 0) continue;
+              const prev = dedupedRawMap.get(epNum);
+              if (!prev) {
+                dedupedRawMap.set(epNum, ep);
+              } else {
+                const scoreEp = (candidate) => (candidate?.still_path ? 3 : 0) + (candidate?.overview && String(candidate.overview).trim().length > 10 ? 2 : 0) + (candidate?.name && String(candidate.name).trim().length > 0 ? 1 : 0) + (candidate?.air_date ? 1 : 0);
+                if (scoreEp(ep) > scoreEp(prev)) {
+                  dedupedRawMap.set(epNum, ep);
+                }
+              }
+            }
+            const mapped = Array.from(dedupedRawMap.values()).sort((a, b) => Number(a.episode_number) - Number(b.episode_number)).map((ep) => ({
               id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
               season: seasonNumber,
-              number: ep.episode_number,
+              number: Number(ep.episode_number),
               title: ep.name || `Epis\xF3dio ${ep.episode_number}`,
               description: ep.overview || "Sinopse oficial deste epis\xF3dio n\xE3o informada.",
               image: ep.still_path ? `${TMDB_IMAGE_BASE2}${ep.still_path}` : "",
@@ -5771,9 +5823,9 @@ var init_streamValidator = __esm({
         const sMatches = Array.from(text2.matchAll(/\b(?:season\s*|temporada\s*|sais(?:on)?\s*|s0*|t0*)(\d{1,2})\b(?!\s*-\s*\d)/gi));
         for (const m of sMatches) {
           const sFound = parseInt(m[1], 10);
-          if (sFound > 0 && sFound <= 50) {
+          if (sFound >= 0 && sFound <= 50) {
             if (sFound !== season) {
-              if (hasExactMatch) {
+              if (hasExactMatch && sFound > 0) {
                 continue;
               }
               if (isDoctorWho && season >= 14 && sFound === mappedProdSeason) {
@@ -5786,6 +5838,11 @@ var init_streamValidator = __esm({
               }
             }
           }
+        }
+        const releaseMetaText = `${streamTitle} ${streamDesc}`;
+        if (season > 0 && !hasExactMatch && /\b(?:ova|oad|sp\s*\d+|special\s*\d+|especial\s*\d+)\b/i.test(releaseMetaText)) {
+          console.warn(`[StreamValidator] Stream de OVA/Especial rejeitado para epis\xF3dio regular T${season}E${episode}: ${streamTitle}`);
+          return false;
         }
         if (season === 1 && /\b(?:clevatess\s+ii|mushoku\s+tensei\s+ii|2nd\s+season|2ª\s*temporada)\b/i.test(text2)) {
           console.warn(`[StreamValidator] Stream da Temporada 2 rejeitado para requisi\xE7\xE3o da Temporada 1: ${streamTitle}`);
@@ -5806,8 +5863,11 @@ var init_streamValidator = __esm({
           const fansubMatch = primaryLine.match(/(?:^|[^\d])\s-\s0*(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|1080p|720p|480p|2160p|web|mkv|mp4|$))/i);
           if (fansubMatch && !/\d+\s*-\s*\d+/.test(primaryLine.slice(Math.max(0, (fansubMatch.index || 0) - 4), (fansubMatch.index || 0) + fansubMatch[0].length + 4))) {
             const titleEp = parseInt(fansubMatch[1], 10);
-            const matchesRel = titleEp === episode;
             const matchesAbs = typeof absoluteEpisode === "number" && titleEp === absoluteEpisode;
+            const romanBySeason = { 2: "ii", 3: "iii", 4: "iv", 5: "v" };
+            const hasExplicitMatchingSeasonTag = new RegExp(`\\b(?:season|temporada|sais(?:on)?)\\s*0*${season}\\b`, "i").test(primaryLine) || new RegExp(`\\b0*${season}(?:(?:st|nd|rd|th)\\s+season|[\xAAa\xB0\xBA]\\s*temporada)\\b`, "i").test(primaryLine) || new RegExp(`\\b[st]0*${season}\\b`, "i").test(primaryLine) || (romanBySeason[season] ? new RegExp(`\\b${romanBySeason[season]}\\b`, "i").test(primaryLine) : false);
+            const requiresSeasonQualificationForRelative = season > 1 && typeof absoluteEpisode === "number" && absoluteEpisode !== episode;
+            const matchesRel = titleEp === episode && (!requiresSeasonQualificationForRelative || hasExplicitMatchingSeasonTag);
             if (!matchesRel && !matchesAbs) {
               console.warn(`[StreamValidator] Release fansub com epis\xF3dio divergente [Ep ${titleEp} vs T${season}E${episode}${absoluteEpisode ? ` / abs ${absoluteEpisode}` : ""}]: ${primaryLine}`);
               return false;
@@ -19105,8 +19165,9 @@ function getCanonicalKeysForItem(item) {
   const isMovie = item.type === "FILME" /* MOVIE */ || item.type === "movie" || item.type === "FILME" || item.mediaFormat === "movie";
   const isSeries = item.type === "S\xC9RIE" /* SERIES */ || item.type === "series" || item.type === "tv" || item.type === "S\xC9RIE" || item.mediaFormat === "series";
   const isAnime = item.type === "ANIME" /* ANIME */ || item.type === "anime" || item.type === "ANIME" || Boolean(item.aniListId) || Boolean(item.malId) || item.genres?.some((g) => g.toLowerCase() === "anime");
-  const cat = isAnime ? "anime" : isMovie ? "movie" : "series";
-  const tmdbMediaType = isMovie ? "movie" : "tv";
+  const isSpecialAnime = !isMovie && isNonSeriesAnimeEntry(item);
+  const cat = isSpecialAnime ? "special" : isAnime ? "anime" : isMovie ? "movie" : "series";
+  const tmdbMediaType = isSpecialAnime ? "special" : isMovie ? "movie" : "tv";
   if (!isMovie && !isNonSeriesAnimeEntry(item)) {
     const canonAnime = resolveCanonicalAnimeEntry(item);
     if (canonAnime) {
@@ -21449,14 +21510,37 @@ var init_sourceConfidenceEngine = __esm({
           return evalResult2;
         }
         if (identity.season !== void 0 && identity.season > 0 && !episodeTag) {
+          if (/\b(?:season\s*0|temporada\s*0|s00|ova|oad)\b/i.test(streamTitle)) {
+            reasons.push("Especial/OVA/Season 0 rejeitado para epis\xF3dio regular");
+            const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
+            this.recordDiagnostic(stream, identity, evalResult2);
+            return evalResult2;
+          }
           const explicitSeasonMatch = streamTitle.match(/\b(\d{1,2})(?:(?:st|nd|rd|th)\s+season|[ªa°º]\s*temporada)\b|\b(?:season|temporada|sais(?:on)?)\s*0*(\d{1,2})\b/i);
           if (explicitSeasonMatch) {
             const declaredSeason = Number(explicitSeasonMatch[1] || explicitSeasonMatch[2]);
-            if (declaredSeason > 0 && declaredSeason <= 50 && declaredSeason !== identity.season) {
+            if (declaredSeason >= 0 && declaredSeason <= 50 && declaredSeason !== identity.season) {
               reasons.push(`Fonte pertence \xE0 Temporada ${declaredSeason}, divergindo da Temporada ${identity.season} solicitada`);
               const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
               this.recordDiagnostic(stream, identity, evalResult2);
               return evalResult2;
+            }
+          }
+          if (identity.season > 1 && identity.episode !== void 0 && typeof identity.absoluteEpisode === "number" && identity.absoluteEpisode !== identity.episode) {
+            const primaryLine = streamTitle.split("\n")[0] || "";
+            const fansubMatch = primaryLine.match(/(?:^|[^\d])\s-\s0*(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|1080p|720p|480p|2160p|web|mkv|mp4|$))/i);
+            if (fansubMatch && !/\d+\s*-\s*\d+/.test(primaryLine.slice(Math.max(0, (fansubMatch.index || 0) - 4), (fansubMatch.index || 0) + fansubMatch[0].length + 4))) {
+              const titleEp = parseInt(fansubMatch[1], 10);
+              const romanBySeason = { 2: "ii", 3: "iii", 4: "iv", 5: "v" };
+              const hasMatchingSeasonMarker = new RegExp(`\\b(?:season|temporada|sais(?:on)?)\\s*0*${identity.season}\\b`, "i").test(primaryLine) || new RegExp(`\\b0*${identity.season}(?:(?:st|nd|rd|th)\\s+season|[\xAAa\xB0\xBA]\\s*temporada)\\b`, "i").test(primaryLine) || new RegExp(`\\b[st]0*${identity.season}\\b`, "i").test(primaryLine) || (romanBySeason[identity.season] ? new RegExp(`\\b${romanBySeason[identity.season]}\\b`, "i").test(primaryLine) : false);
+              const validAbsolute = titleEp === identity.absoluteEpisode;
+              const validQualifiedRel = titleEp === identity.episode && hasMatchingSeasonMarker;
+              if (!validAbsolute && !validQualifiedRel) {
+                reasons.push(`Release fansub "${primaryLine}" (Ep ${titleEp}) sem qualifica\xE7\xE3o da T${identity.season} diverge do epis\xF3dio absoluto esperado (${identity.absoluteEpisode})`);
+                const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
+                this.recordDiagnostic(stream, identity, evalResult2);
+                return evalResult2;
+              }
             }
           }
         }

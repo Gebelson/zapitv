@@ -673,13 +673,20 @@ export const TvApp: React.FC<TvAppProps> = ({
       return;
     }
 
-    // 1. Se playingItem já corresponde à rota, nada a fazer — mantém reprodução contínua
+    // 1. Se playingItem já corresponde à rota, sincroniza temporada/episódio caso tenham avançado durante a reprodução
     if (
       playingItem &&
       isContentItemMatchingRoute(playingItem.item, parsed.id) &&
       isMediaTypeCompatible(playingItem.item, parsed.mediaType)
     ) {
       setTvWatchNotFound(false);
+      const nextSeason = parsed.season ?? playingItem.season;
+      const nextEpisode = parsed.episode ?? playingItem.episode;
+      if (nextSeason !== playingItem.season || nextEpisode !== playingItem.episode) {
+        setPlayingItem(prev => (prev ? { ...prev, season: nextSeason, episode: nextEpisode } : prev));
+        setSelectedDetailSeason(nextSeason);
+        setSelectedDetailEpisode(nextEpisode);
+      }
       return;
     }
 
@@ -838,14 +845,18 @@ export const TvApp: React.FC<TvAppProps> = ({
   const handleClosePlayer = useCallback(() => {
     const itemToPreserve = playingItem?.item || selectedDetailItem;
     if (itemToPreserve) {
+      const parsedNow = parseWatchRoute(location.pathname);
+      const cont = storageService.getPlaybackContinuity(itemToPreserve);
+      const latestSeason = (parsedNow.isWatch && parsedNow.season) || playingItem?.season || cont.season;
+      const latestEpisode = (parsedNow.isWatch && parsedNow.episode) || playingItem?.episode || cont.episode;
       setSelectedDetailItem(itemToPreserve);
-      setSelectedDetailSeason(playingItem?.season || storageService.getPlaybackContinuity(itemToPreserve).season);
-      setSelectedDetailEpisode(playingItem?.episode || storageService.getPlaybackContinuity(itemToPreserve).episode);
+      setSelectedDetailSeason(latestSeason);
+      setSelectedDetailEpisode(latestEpisode);
     }
     setPlayingItem(null);
     setTvWatchNotFound(false);
     navigate('/tv', { replace: true });
-  }, [playingItem, selectedDetailItem, navigate]);
+  }, [playingItem, selectedDetailItem, location.pathname, navigate]);
 
   const handleLeaveWatchError = useCallback(() => {
     setTvWatchNotFound(false);
@@ -1101,6 +1112,7 @@ export const TvApp: React.FC<TvAppProps> = ({
           {/* Modal de Detalhes Cinematográfico */}
           {selectedDetailItem && (
             <TvDetailsModal
+              key={`tv-details-${selectedDetailItem.id}`}
               item={selectedDetailItem}
               initialSeason={selectedDetailSeason}
               initialEpisode={selectedDetailEpisode}
