@@ -6,6 +6,8 @@ import { CanonicalMediaIdentity } from '../identity/canonicalIdentity';
 import { sourceConfidenceEngine, SourceConfidence } from '../identity/sourceConfidenceEngine';
 import { playbackOptimizerService } from '../playback/PlaybackOptimizerService';
 import { isSourcePlayableHere } from '../providers/sourceReadiness';
+import { deviceCapabilityDetector } from '../stream-engine/deviceCapabilityDetector';
+import { sourceQualityMemory } from '../stream-engine/sourceQualityMemory';
 
 export interface SourceScoringResult {
   score: number;
@@ -48,7 +50,12 @@ export class SourceSelectionService {
    */
   public evaluateStream(
     stream: StremioStream,
-    options: { hasExternalPtSub: boolean; identity?: CanonicalMediaIdentity }
+    options: {
+      hasExternalPtSub: boolean;
+      identity?: CanonicalMediaIdentity;
+      preferDubbed?: boolean;
+      preferredQuality?: string;
+    }
   ): SourceScoringResult {
     // 0. AVALIAÇÃO DE CONFIANÇA E IDENTIDADE DA OBRA
     let confidence: SourceConfidence = 'PROVISIONAL';
@@ -115,17 +122,51 @@ export class SourceSelectionService {
     const codecBonus = codecEval.bonus;
     const codecExplanation = ` • ${codecEval.explanation}`;
 
-    // 0.1 Desempenho e velocidade histórica do provedor da fonte
+    // 0.1 Desempenho e velocidade histórica do provedor da fonte + SourceQualityMemory por dispositivo
+    const deviceProfile = deviceCapabilityDetector.detect();
+    const deviceCompat = deviceCapabilityDetector.assessCompatibility(stream, deviceProfile);
+    let deviceCompatModifier = 0;
+    let deviceCompatExplanation = '';
+    const isHardVideoOrContainerIncompat = !deviceCompat.compatible && (
+      deviceCompat.failureCategory === 'SECURITY_BLOCKED' ||
+      deviceCompat.failureCategory === 'TORRENT_NO_ENGINE' ||
+      (deviceCompat.failureCategory === 'CODEC_INCOMPATIBLE' && (
+        deviceCompat.container === 'mkv' ||
+        deviceCompat.videoCodec === 'hevc' ||
+        deviceCompat.videoCodec === 'av1' ||
+        deviceCompat.videoCodec === 'vp9' ||
+        deviceCompat.audioCodec === 'dts'
+      ))
+    );
+    if (isHardVideoOrContainerIncompat) {
+      // Incompatibilidade técnica definitiva com o dispositivo (MKV/HEVC/AV1/DTS/Torrent/Security) é eliminatória!
+      deviceCompatModifier = -120000;
+      deviceCompatExplanation = ` • Incompatível com dispositivo (${deviceCompat.reasons[0] || 'codec/container'})`;
+    }
+
     const providerId = stream.providerId;
     let providerBonus = 0;
     let providerExplanation = '';
     if (providerId) {
       providerBonus = playbackOptimizerService.getProviderScore(providerId);
+      const protocolKey = (stream.sourceType === 'hls' || stream.url?.includes('.m3u8')) ? 'hls'
+        : (stream.sourceType === 'dash' || stream.url?.includes('.mpd')) ? 'dash'
+        : 'http_direct';
+      const memScore = sourceQualityMemory.computeQualityScore({
+        providerId,
+        deviceProfileKey: deviceProfile.profileKey,
+        mediaFormat: String(options.identity?.type || '').toLowerCase() === 'movie' || String(options.identity?.type || '').toLowerCase() === 'filme'
+          ? 'movie'
+          : (String(options.identity?.type || '').toLowerCase() === 'anime' ? 'anime' : 'series'),
+        protocol: protocolKey,
+        compatProfile: `${deviceCompat.container}:${deviceCompat.videoCodec}:${deviceCompat.audioCodec}`
+      });
+      providerBonus += Math.round(memScore.score * 0.25);
       if (providerBonus > 0) providerExplanation = ' • Provedor Rápido';
       else if (providerBonus < 0) providerExplanation = ' • Provedor Instável';
     }
 
-    // 0.2 Adaptação inteligente à velocidade da conexão (3G / 2G / Slow Wi-Fi vs Alta Velocidade)
+    // 0.2 Adaptação inteligente à velocidade da conexão (3G / 2G / Slow Wi-Fi vs Alta Velocidade) e hardware eco (Fire TV)
     const netProfile = playbackOptimizerService.getNetworkProfile();
     let networkBonus = 0;
     let networkExplanation = '';
@@ -136,7 +177,7 @@ export class SourceSelectionService {
     let qualityBonus = 20;
     for (const [qKey, qScore] of Object.entries(QUALITY_SCORES)) {
       if (
-        combined.includes(qKey.toLowerCase()) || 
+        combined.includes(qKey.toLowerCase()) ||
         (stream.quality && stream.quality.toLowerCase().includes(qKey.toLowerCase()))
       ) {
         qualityBonus = qScore;
@@ -144,17 +185,27 @@ export class SourceSelectionService {
       }
     }
 
-    if (netProfile.isSlowConnection) {
-      // Conexão lenta: penaliza 4K/2160p (bitrate elevado que inevitavelmente causará buffering contínuo)
+    // Respeita preferência explícita de qualidade quando informada
+    if (options.preferredQuality) {
+      const prefQ = options.preferredQuality.toLowerCase();
+      if (combined.includes(prefQ) || (stream.quality && stream.quality.toLowerCase().includes(prefQ))) {
+        qualityBonus += 2500;
+      }
+    }
+
+    if (netProfile.isSlowConnection || deviceProfile.hardwareTier === 'eco') {
+      // Conexão lenta ou Fire TV eco: penaliza 4K/2160p (bitrate elevado que causa buffering/stuttering)
       if (qualityBonus >= 50) {
-        networkBonus -= 25000;
-        networkExplanation = ' • 4K evitado em rede lenta';
+        networkBonus -= netProfile.isSlowConnection ? 25000 : 8000;
+        networkExplanation = netProfile.isSlowConnection
+          ? ' • 4K evitado em rede lenta'
+          : ' • 4K despriorizado em dispositivo eco';
       }
       // Favorece fontes HLS (com ABR nativo) e resoluções leves (720p/480p)
       if (stream.sourceType === 'hls' || (stream.url && stream.url.includes('.m3u8'))) {
-        networkBonus += 8000;
+        networkBonus += netProfile.isSlowConnection ? 8000 : 3000;
         networkExplanation = ' • HLS ABR Priorizado';
-      } else if (qualityBonus <= 30) {
+      } else if (qualityBonus <= 30 && netProfile.isSlowConnection) {
         networkBonus += 4000;
       }
     }
@@ -166,7 +217,11 @@ export class SourceSelectionService {
     const webReadyPenalty = isEngineTorrent ? -80000 : (isNotWebReady ? -15000 : 0);
     const webReadyExplanation = isEngineTorrent ? ' (Requer motor externo)' : (isNotWebReady ? ' (Web-ready restrito)' : '');
 
-    const performanceModifiers = providerBonus + networkBonus;
+    // Se o usuário optou explicitamente por legendado (preferDubbed === false), reduz prioridade de dublagem
+    const preferDubbed = options.preferDubbed !== false;
+    const dubbedPrefOffset = preferDubbed ? 0 : -65000;
+
+    const performanceModifiers = providerBonus + networkBonus + deviceCompatModifier;
 
     // =========================================================================
     // PRIORIDADE 1: ÁUDIO DUBLADO PT-BR (Base: 100.000 pontos)
@@ -191,7 +246,7 @@ export class SourceSelectionService {
         subExplanation = 'placas em outro idioma';
       }
 
-      const score = 100000 + subTierBonus + qualityBonus + confidenceBonus + webReadyPenalty + codecBonus + performanceModifiers;
+      const score = 100000 + dubbedPrefOffset + subTierBonus + qualityBonus + confidenceBonus + webReadyPenalty + codecBonus + performanceModifiers;
       return {
         score,
         priority: 1,
@@ -201,7 +256,7 @@ export class SourceSelectionService {
         audioAnalysis: audio,
         subtitleAnalysis: sub,
         codecInfo,
-        explanation: `Prioridade 1: Áudio Dublado PT-BR (${subExplanation}, score: ${score})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${providerExplanation}${networkExplanation}`
+        explanation: `Prioridade 1: Áudio Dublado PT-BR (${subExplanation}, score: ${score})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${deviceCompatExplanation}${providerExplanation}${networkExplanation}`
       };
     }
 
@@ -294,11 +349,14 @@ export class SourceSelectionService {
     // =========================================================================
     // PRIORIDADE 6: OUTROS IDIOMAS / HARDSUB ESTRANGEIRO SEM PT-BR
     // Penalizado para nunca ser escolhido quando houver opção em português.
+    // IMPORTANTE: NUNCA ressuscita fontes com penalidade eliminatória (SUSPICIOUS,
+    // torrent sem motor ou codec/container incompatível com o dispositivo)!
     // =========================================================================
     const isForeignHardsub = sub.format === 'hardsub_foreign';
     const baseScore = isForeignHardsub ? 1000 : 5000;
     const rawScore = baseScore + qualityBonus + confidenceBonus + webReadyPenalty + codecBonus + performanceModifiers;
-    const score = Math.max(100, rawScore);
+    const hasEliminatoryPenalty = confidenceBonus < 0 || webReadyPenalty < 0 || deviceCompatModifier < -50000;
+    const score = hasEliminatoryPenalty ? rawScore : Math.max(100, rawScore);
 
     return {
       score,
@@ -309,7 +367,7 @@ export class SourceSelectionService {
       audioAnalysis: audio,
       subtitleAnalysis: sub,
       codecInfo,
-      explanation: `Prioridade 6: Idioma estrangeiro / Hardsub estrangeiro (score: ${score})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${providerExplanation}${networkExplanation}`
+      explanation: `Prioridade 6: Idioma estrangeiro / Hardsub estrangeiro (score: ${score})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${deviceCompatExplanation}${providerExplanation}${networkExplanation}`
     };
   }
 
@@ -344,7 +402,9 @@ export class SourceSelectionService {
     const scored = streams.map(stream => {
       const evaluation = this.evaluateStream(stream, {
         hasExternalPtSub: options.hasExternalPtSub,
-        identity: options.identity
+        identity: options.identity,
+        preferDubbed: options.preferDubbed,
+        preferredQuality: options.preferredQuality
       });
 
       return {

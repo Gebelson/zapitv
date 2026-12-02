@@ -24,6 +24,7 @@ export class StremioRequestError extends Error {
   public readonly directFailed?: boolean;
   public readonly proxyFailed?: boolean;
   public readonly rawMessage: string;
+  public readonly retryAfter?: string;
 
   constructor(params: {
     message: string;
@@ -34,6 +35,7 @@ export class StremioRequestError extends Error {
     directFailed?: boolean;
     proxyFailed?: boolean;
     rawMessage?: string;
+    retryAfter?: string;
   }) {
     super(params.message);
     this.name = 'StremioRequestError';
@@ -44,6 +46,7 @@ export class StremioRequestError extends Error {
     this.directFailed = params.directFailed;
     this.proxyFailed = params.proxyFailed;
     this.rawMessage = params.rawMessage || params.message;
+    this.retryAfter = params.retryAfter;
   }
 }
 
@@ -79,7 +82,7 @@ async function executeHttpRequest(
   url: string,
   timeoutMs: number,
   userSignal?: AbortSignal
-): Promise<{ ok: boolean; status: number; text: string; json?: any }> {
+): Promise<{ ok: boolean; status: number; text: string; json?: any; retryAfter?: string }> {
   if (userSignal?.aborted) {
     throw new StremioRequestError({
       message: 'Requisição cancelada pelo usuário.',
@@ -122,11 +125,13 @@ async function executeHttpRequest(
       }
     }
 
+    const retryAfter = response.headers?.get?.('retry-after') || undefined;
     return {
       ok: response.ok,
       status: response.status,
       text,
-      json
+      json,
+      retryAfter
     };
   } catch (err: any) {
     if (userSignal?.aborted) {
@@ -264,7 +269,8 @@ export class StremioClient {
           status: result.status,
           endpoint: url,
           url,
-          rawMessage: result.text
+          rawMessage: result.text,
+          retryAfter: result.retryAfter || (typeof result.json?.retryAfter === 'string' || typeof result.json?.retryAfter === 'number' ? String(result.json.retryAfter) : undefined)
         });
       }
 
@@ -362,7 +368,8 @@ export class StremioClient {
           kind: result.status === 429 ? 'RATE_LIMITED' : 'HTTP_ERROR',
           status: result.status,
           endpoint,
-          url: directUrl
+          url: directUrl,
+          retryAfter: result.retryAfter || (typeof result.json?.retryAfter === 'string' || typeof result.json?.retryAfter === 'number' ? String(result.json.retryAfter) : undefined)
         });
       }
       if (result.json !== undefined) {
@@ -438,7 +445,8 @@ export class StremioClient {
           url: proxyUrl,
           directFailed: Boolean(directError),
           proxyFailed: true,
-          rawMessage: proxyResult.text
+          rawMessage: proxyResult.text,
+          retryAfter: proxyResult.retryAfter || (typeof proxyResult.json?.retryAfter === 'string' || typeof proxyResult.json?.retryAfter === 'number' ? String(proxyResult.json.retryAfter) : undefined)
         });
       }
 
@@ -484,7 +492,8 @@ export class StremioClient {
         url: directUrl,
         directFailed: Boolean(directError),
         proxyFailed: true,
-        rawMessage: proxyErr?.rawMessage || directError?.rawMessage
+        rawMessage: proxyErr?.rawMessage || directError?.rawMessage,
+        retryAfter: proxyErr?.retryAfter || directError?.retryAfter
       });
     }
   }

@@ -14,6 +14,8 @@
 import type { HlsConfig } from 'hls.js';
 import { StremioStream } from '../stremio/stremioTypes';
 import { audioCodecService } from '../audio/audioCodecService';
+import { deviceCapabilityDetector } from '../stream-engine/deviceCapabilityDetector';
+import { sourceQualityMemory } from '../stream-engine/sourceQualityMemory';
 
 export interface NetworkProfile {
   effectiveType: 'slow-2g' | '2g' | '3g' | '4g' | 'wifi' | 'unknown';
@@ -680,6 +682,15 @@ export class PlaybackOptimizerService {
         if (devStats.avgTtffMs < 1200) score += 3000;
       }
     }
+
+    // Integra histórico real e auditável da SourceQualityMemory do Smart Stream Engine (com decaimento temporal)
+    try {
+      const cap = deviceCapabilityDetector.detect();
+      const memAgg = sourceQualityMemory.getProviderAggregateForDevice(providerId, cap.profileKey);
+      if (memAgg.attempts > 0) {
+        score += Math.round(Math.max(-4000, Math.min(4000, memAgg.score * 0.35)));
+      }
+    } catch {}
 
     return score;
   }

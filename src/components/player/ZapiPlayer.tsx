@@ -65,6 +65,7 @@ import { tvNavigationManager } from '../../core/tv/tvNavigationManager';
 import { TvPlayerControls } from './TvPlayerControls';
 import { mobileFullscreenService, MobileFullscreenState } from '../../core/mobile/mobileFullscreenService';
 import { setFocus, getCurrentFocusKey } from '@noriginmedia/norigin-spatial-navigation';
+import { smartStreamOrchestrator } from '../../core/stream-engine';
 
 export interface NextEpisodeInfo {
   season: number;
@@ -84,6 +85,7 @@ interface ZapiPlayerProps {
   nextEpisodeInfo?: NextEpisodeInfo | null;
   playbackSessionId?: string;
   loadingTraceId?: string;
+  engineRequestId?: string;
   navigationType?: NavigationType;
   initialPlayIntro?: boolean;
   onIntroCompleted?: () => void;
@@ -156,6 +158,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   nextEpisodeInfo,
   playbackSessionId,
   loadingTraceId,
+  engineRequestId,
   navigationType,
   initialPlayIntro,
   onIntroCompleted,
@@ -167,6 +170,31 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
 }) => {
   useEffect(() => uiSoundService.beginPlayback(), []);
   const isTvPlayback = (typeof window !== 'undefined' && window.location.pathname.startsWith('/tv')) || tvModeService.isTvMode();
+  const activeEngineRequestIdRef = useRef<string>(engineRequestId || '');
+  const ownsEngineSessionRef = useRef<boolean>(false);
+  const sourceLoadStartWallRef = useRef<number>(0);
+  const playbackStableReportedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (engineRequestId) {
+      activeEngineRequestIdRef.current = engineRequestId;
+      ownsEngineSessionRef.current = false;
+    } else if (!activeEngineRequestIdRef.current) {
+      const created = smartStreamOrchestrator.createSession(item, {
+        season: initialSeason,
+        episode: initialEpisode
+      });
+      activeEngineRequestIdRef.current = created.context.requestId;
+      ownsEngineSessionRef.current = true;
+    }
+    return () => {
+      if (ownsEngineSessionRef.current && activeEngineRequestIdRef.current) {
+        smartStreamOrchestrator.disposeSession(activeEngineRequestIdRef.current, 'ZapiPlayer desmontado');
+        activeEngineRequestIdRef.current = '';
+        ownsEngineSessionRef.current = false;
+      }
+    };
+  }, [engineRequestId, item.id, initialSeason, initialEpisode]);
   const [selectedStreamIndex, setSelectedStreamIndex] = useState(0);
   const currentStream = streams[selectedStreamIndex] || streams[0];
   const sourceEvidenceRef = useRef<{
@@ -2511,8 +2539,9 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
     if (isSwitchingStreamRef.current) return;
     isSwitchingStreamRef.current = true;
     if (isTvPlayback) playbackOptimizerService.recordTvPlaybackEvent('source_fallback');
-    // Capture the exact position before removing src: video.load() resets currentTime.
+    // Capture exact position & confirmation state before removing src / resetting state
     const positionBeforeCleanup = videoRef.current?.currentTime || latestProgressRef.current.currentTime || 0;
+    const wasPlaybackConfirmed = playbackConfirmationRef.current.confirmed;
     playbackConfirmationRef.current = createPlaybackConfirmationState();
     const classifiedCause = classifyCanonicalPlaybackCause(reason);
     if (loadingTraceId) mediaLoadingTracker.recordEvent(loadingTraceId, 'SOURCE_VALIDATION',
@@ -2522,7 +2551,23 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
     if (currentStream?.url) {
       markSourceTemporarilyProblematic(currentStream.url, reason);
     }
-    if (currentStream?.providerId) {
+    let reportedFailureToEngine = false;
+    if (currentStream && activeEngineRequestIdRef.current) {
+      try {
+        smartStreamOrchestrator.handlePlaybackFailure(
+          activeEngineRequestIdRef.current,
+          currentStream,
+          streams,
+          {
+            message: reason,
+            phase: wasPlaybackConfirmed ? 'mid_playback' : 'startup',
+            bufferingMs: playbackOptimizerService.getTelemetry().totalBufferingDurationMs
+          }
+        );
+        reportedFailureToEngine = true;
+      } catch {}
+    }
+    if (!reportedFailureToEngine && currentStream?.providerId) {
       playbackOptimizerService.recordPlaybackFailureForDevice(currentStream.providerId, reason);
     }
 
@@ -2939,8 +2984,15 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
       setErrorMessage('Esta fonte não permite reprodução direta segura neste navegador. O proxy de vídeo da Vercel está desativado.');
       return;
     }
-    const isTvPlayback = window.location.pathname.startsWith('/tv');
+    const isTvPlayback = window.location.pathname.startsWith('/tv') || tvModeService.isTvMode();
     const sourceLoadStartedAt = performance.now();
+    sourceLoadStartWallRef.current = Date.now();
+    playbackStableReportedRef.current = false;
+    if (activeEngineRequestIdRef.current) {
+      try {
+        smartStreamOrchestrator.reportPlaybackStarting(activeEngineRequestIdRef.current, currentStream);
+      } catch {}
+    }
     // FrostStream publishes direct media URLs for clients without a Referer.
     // Its redirect returns 403 for this site's Referer, while the same video
     // plays normally when the browser omits it. Scope the policy to this source.
@@ -3442,7 +3494,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
 
   // Loop de monitoramento de saúde de reprodução, ABR dinâmico e recuperação ativa de travamentos (Stall Watchdog)
   useEffect(() => {
-    const isTvPlayback = window.location.pathname.startsWith('/tv');
+    const isTvPlayback = window.location.pathname.startsWith('/tv') || tvModeService.isTvMode();
     const interval = setInterval(() => {
       const video = videoRef.current;
       if (!video) return;
@@ -3519,15 +3571,17 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
         return;
       }
 
-      // 2. Desktop Stall Watchdog calibrado para distinguir buffering de falha real
-      const isBufferingOrSeeking = isSeeking || isSeekingRef.current || video.seeking || video.readyState < 3 || isLoading;
+      // 2. Desktop Stall Watchdog calibrado para distinguir buffering inicial de travamento real pós-início
+      const playbackAlreadyConfirmed = playbackConfirmationRef.current.confirmed;
+      const isBufferingOrSeeking = isSeeking || isSeekingRef.current || video.seeking ||
+        (!playbackAlreadyConfirmed && (video.readyState < 3 || isLoading));
       if (isBufferingOrSeeking) {
         stallTimerRef.current = 0;
         lastPlaybackPositionRef.current = video.currentTime;
         return;
       }
 
-      if (isPlaying && !isLoading && !isSwitchingAudio && !isSeeking && !isPlayingIntro) {
+      if (isPlaying && (!isLoading || playbackAlreadyConfirmed) && !isSwitchingAudio && !isSeeking && !isPlayingIntro) {
         const curPos = video.currentTime;
         const diff = Math.abs(curPos - lastPlaybackPositionRef.current);
 
@@ -4599,17 +4653,63 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
                   mediaLoadingTracker.recordEvent(loadingTraceId, 'CONTENT_PLAYING', 'ZapiPlayer', 'STARTED');
                   mediaLoadingTracker.transition(loadingTraceId, 'PLAYING');
                 }
-                if (loadingTraceId && nextConfirmation.confirmed && !priorConfirmation.confirmed) {
+                if (nextConfirmation.confirmed && !priorConfirmation.confirmed) {
                   consecutiveFallbackCountRef.current = 0;
                   isDynamicRecoveryTriggeredRef.current = false;
-                  if (currentStream?.providerId) {
-                    playbackOptimizerService.recordPlaybackConfirmedForDevice(currentStream.providerId);
+                  const measuredTtffMs = sourceLoadStartWallRef.current > 0
+                    ? Math.max(50, Date.now() - sourceLoadStartWallRef.current)
+                    : undefined;
+                  const confirmedFrames = presentedFrames === null || nextConfirmation.framesAtStart === null
+                    ? Math.max(1, presentedFrames ?? 1)
+                    : Math.max(1, presentedFrames - nextConfirmation.framesAtStart);
+                  const confirmedSeconds = Math.max(0.5, cur - (nextConfirmation.startedAtSeconds || 0));
+                  let confirmedInEngine = false;
+                  if (currentStream && activeEngineRequestIdRef.current) {
+                    try {
+                      confirmedInEngine = smartStreamOrchestrator.reportPlaybackConfirmed(activeEngineRequestIdRef.current, currentStream, {
+                        decodedFrames: confirmedFrames,
+                        timeAdvancedSec: confirmedSeconds,
+                        videoWidth: video.videoWidth,
+                        videoHeight: video.videoHeight,
+                        ttffMs: measuredTtffMs,
+                        bufferingMs: playbackOptimizerService.getTelemetry().totalBufferingDurationMs,
+                        watchDurationMs: Math.round(confirmedSeconds * 1000)
+                      });
+                    } catch {}
                   }
-                  mediaLoadingTracker.recordEvent(loadingTraceId, 'PLAYBACK_CONFIRMED', 'ZapiPlayer', 'OK', {
-                    mediaSeconds: cur - (nextConfirmation.startedAtSeconds || 0),
-                    frames: presentedFrames === null || nextConfirmation.framesAtStart === null
-                      ? 0 : presentedFrames - nextConfirmation.framesAtStart
-                  });
+                  if (!confirmedInEngine && currentStream?.providerId) {
+                    playbackOptimizerService.recordPlaybackConfirmedForDevice(currentStream.providerId, measuredTtffMs);
+                  }
+                  if (loadingTraceId) {
+                    mediaLoadingTracker.recordEvent(loadingTraceId, 'PLAYBACK_CONFIRMED', 'ZapiPlayer', 'OK', {
+                      mediaSeconds: cur - (nextConfirmation.startedAtSeconds || 0),
+                      frames: presentedFrames === null || nextConfirmation.framesAtStart === null
+                        ? 0 : presentedFrames - nextConfirmation.framesAtStart,
+                      ttffMs: measuredTtffMs
+                    });
+                  }
+                }
+                if (
+                  nextConfirmation.confirmed &&
+                  !playbackStableReportedRef.current &&
+                  currentStream &&
+                  activeEngineRequestIdRef.current &&
+                  nextConfirmation.startedAtMs !== null &&
+                  Date.now() - nextConfirmation.startedAtMs >= 15_000 &&
+                  cur - (nextConfirmation.startedAtSeconds || 0) >= 15
+                ) {
+                  playbackStableReportedRef.current = true;
+                  const optTel = playbackOptimizerService.getTelemetry();
+                  try {
+                    smartStreamOrchestrator.reportPlaybackStable(activeEngineRequestIdRef.current, currentStream, {
+                      decodedFrames: Math.max(1, presentedFrames ?? 1),
+                      timeAdvancedSec: cur - (nextConfirmation.startedAtSeconds || 0),
+                      videoWidth: video.videoWidth,
+                      videoHeight: video.videoHeight,
+                      bufferingMs: optTel.totalBufferingDurationMs,
+                      watchDurationMs: Date.now() - nextConfirmation.startedAtMs
+                    });
+                  } catch {}
                 }
                 const evidence = sourceEvidenceRef.current;
                 if (evidence && !evidence.reported && !isPlayingIntro && isIntroEnded &&

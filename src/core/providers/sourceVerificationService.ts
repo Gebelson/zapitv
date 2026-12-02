@@ -7,6 +7,8 @@ import { sourceConfidenceEngine } from '../identity/sourceConfidenceEngine';
 import { streamValidator } from './streamValidator';
 import { sourceSelectionService } from '../selection/sourceSelectionService';
 import { isSourcePlayableHere } from './sourceReadiness';
+import { diagnosticService } from '../catalog/DiagnosticService';
+import { smartStreamOrchestrator } from '../stream-engine/smartStreamOrchestrator';
 import { animeSeasonMappingService } from '../anime/animeSeasonMappingService';
 import {
   matchSplitAnimeSeasonEntry,
@@ -75,6 +77,7 @@ export interface VerificationDiagnosticLog {
 
 export interface VerifySourcesOptions {
   signal?: AbortSignal;
+  engineRequestId?: string;
   onStateChange?: (state: VerificationState, message?: string) => void;
   onProgressiveStreams?: (streams: StremioStream[]) => void;
   forceRefresh?: boolean;
@@ -155,6 +158,11 @@ class SourceVerificationService {
         detail.outcome = 'TIMEOUT';
       }
       latestProviderOutcome.set(detail.providerId, detail);
+      diagnosticService.recordProviderQuery(
+        detail.providerId,
+        detail.durationMs || 0,
+        detail.outcome === 'SUCCESS_WITH_STREAMS' || detail.outcome === 'SUCCESS_EMPTY'
+      );
       if (!diagnostic.queriedProviders.includes(detail.providerId)) {
         diagnostic.queriedProviders.push(detail.providerId);
       }
@@ -292,6 +300,7 @@ class SourceVerificationService {
     // Validação estrita de compatibilidade técnica e correspondência canônica de identidade
     const isPlayableAndCanonicallyVerified = (s: StremioStream): boolean => {
       if (!isSourcePlayableHere(s)) {
+        diagnosticService.recordRejection('invalidMediaFormat');
         diagnostic.rejectedStreams.push({
           title: s.title || s.name || 'Stream sem título',
           providerId: s.providerId,
@@ -301,6 +310,7 @@ class SourceVerificationService {
       }
       const evaluation = sourceConfidenceEngine.evaluate(s, canonicalIdentity);
       if (!evaluation.isMatch || evaluation.confidence === 'REJECTED' || evaluation.confidence === 'QUARANTINED') {
+        diagnosticService.recordRejection(evaluation.confidence === 'QUARANTINED' ? 'parkedOrAdDomain' : 'identityMismatch');
         diagnostic.rejectedStreams.push({
           title: s.title || s.name || 'Stream sem título',
           providerId: s.providerId,
@@ -310,6 +320,18 @@ class SourceVerificationService {
       }
       return true;
     };
+
+    // Reutiliza a sessão ativa do Smart Stream Engine quando fornecida pelo caller (evita descartar a sessão do ZapiPlayer!)
+    const existingSession = options?.engineRequestId
+      ? smartStreamOrchestrator.getSession(options.engineRequestId)
+      : undefined;
+    const ownsEngineSession = !existingSession || existingSession.disposed;
+    const engineSession = ownsEngineSession
+      ? smartStreamOrchestrator.createSession(item, {
+          season: episode?.season,
+          episode: episode?.episode
+        })
+      : existingSession;
 
     // 0. Se o item já possui verifiedStreams pré-validadas de acervo oficial ou teste, aproveita-as imediatamente
     if (item.verifiedStreams && Array.isArray(item.verifiedStreams) && item.verifiedStreams.length > 0) {
@@ -367,6 +389,9 @@ class SourceVerificationService {
 
     // Se a primeira verificação encontrou fontes válidas, FINALIZA IMEDIATAMENTE (Requisito 3 e 9)
     if (phase1Playable.length > 0) {
+      for (const s of phase1Playable.slice(0, 10)) {
+        smartStreamOrchestrator.ensureCandidateForStream(engineSession, s);
+      }
       diagnostic.finalState = 'AVAILABLE';
       diagnostic.totalDurationMs = Date.now() - overallStart;
       this.recordLog(diagnostic, phase1Playable);
@@ -380,6 +405,9 @@ class SourceVerificationService {
 
     // Se o sinal de cancelamento foi disparado, encerra sem segunda verificação
     if (options?.signal?.aborted) {
+      if (ownsEngineSession) {
+        smartStreamOrchestrator.disposeSession(engineSession.context.requestId, 'Verificação cancelada pelo usuário');
+      }
       diagnostic.finalState = 'INCONCLUSIVE';
       diagnostic.inconclusiveReason = 'Operação cancelada pelo usuário';
       diagnostic.totalDurationMs = Date.now() - overallStart;
@@ -403,6 +431,9 @@ class SourceVerificationService {
     // Pequeno intervalo progressivo antes de retentar provedores com erro/timeout transitório
     await new Promise(r => setTimeout(r, 450));
     if (options?.signal?.aborted) {
+      if (ownsEngineSession) {
+        smartStreamOrchestrator.disposeSession(engineSession.context.requestId, 'Verificação fase 2 cancelada pelo usuário');
+      }
       diagnostic.finalState = 'INCONCLUSIVE';
       diagnostic.totalDurationMs = Date.now() - overallStart;
       this.recordLog(diagnostic);

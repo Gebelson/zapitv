@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { X, Search, RefreshCw, Activity, CheckCircle2, AlertTriangle, Clock, Database, Radio, Download } from 'lucide-react';
+import { X, Search, RefreshCw, Activity, CheckCircle2, AlertTriangle, Clock, Database, Radio, Download, ShieldAlert, Cpu } from 'lucide-react';
 import { diagnosticService, CatalogDiagnosticReport, CanonicalTraceResult } from '../../core/catalog/DiagnosticService';
 import { mediaAvailabilityIndex } from '../../core/catalog/MediaAvailabilityIndex';
 import { catalogAvailabilityQueue } from '../../core/catalog/CatalogAvailabilityQueue';
+import { smartStreamOrchestrator, type EngineTelemetrySnapshot } from '../../core/stream-engine';
 
 interface CatalogDiagnosticModalProps {
   isOpen: boolean;
@@ -16,6 +17,8 @@ export const CatalogDiagnosticModal: React.FC<CatalogDiagnosticModalProps> = ({
   isDarkMode
 }) => {
   const [report, setReport] = useState<CatalogDiagnosticReport>(() => diagnosticService.getFullReport());
+  const [engineTelemetry, setEngineTelemetry] = useState<EngineTelemetrySnapshot>(() => smartStreamOrchestrator.getTelemetrySnapshot());
+  const [serverDiagnostic, setServerDiagnostic] = useState<any>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [traceResult, setTraceResult] = useState<CanonicalTraceResult | null>(null);
   const [isTracing, setIsTracing] = useState(false);
@@ -24,17 +27,25 @@ export const CatalogDiagnosticModal: React.FC<CatalogDiagnosticModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
-    // Validação estrita de autorização administrativa no backend
+    // Validação estrita de autorização administrativa no backend + telemetria sanitizada do servidor
     fetch('/api/catalog/diagnostic', { credentials: 'include' })
-      .then(res => {
+      .then(async res => {
         if (res.status === 403 || res.status === 401) {
           onClose();
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data) setServerDiagnostic(data);
         }
       })
       .catch(() => {});
 
+    setEngineTelemetry(smartStreamOrchestrator.getTelemetrySnapshot());
+
     const interval = setInterval(() => {
       setReport(diagnosticService.getFullReport());
+      setEngineTelemetry(smartStreamOrchestrator.getTelemetrySnapshot());
     }, 2000);
     return () => clearInterval(interval);
   }, [isOpen, onClose]);
@@ -71,10 +82,15 @@ export const CatalogDiagnosticModal: React.FC<CatalogDiagnosticModalProps> = ({
   };
 
   const handleExportJson = () => {
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(report, null, 2));
+    const payload = {
+      catalogReport: report,
+      smartStreamEngine: engineTelemetry,
+      serverDiagnostic: serverDiagnostic || undefined
+    };
+    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(payload, null, 2));
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute("href", dataStr);
-    downloadAnchor.setAttribute("download", `zapitv-catalog-diagnostic-${Date.now()}.json`);
+    downloadAnchor.setAttribute("download", `zapitv-smart-stream-diagnostic-${Date.now()}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
@@ -285,6 +301,110 @@ export const CatalogDiagnosticModal: React.FC<CatalogDiagnosticModalProps> = ({
                 <span className="opacity-80">Outros</span>
                 <span className="font-bold text-rose-400 px-2 py-0.5 rounded-md bg-rose-500/10">{report.rejections.other}</span>
               </div>
+            </div>
+          </div>
+
+          {/* Smart Stream Engine — Telemetria Real e Saúde em 6 Dimensões */}
+          <div className={`p-5 rounded-2xl border space-y-4 ${isDarkMode ? 'bg-gray-900/40 border-gray-800' : 'bg-gray-50 border-gray-200'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-cyan-400" />
+                  ZapiTV Smart Stream Engine — Telemetria Real
+                </h3>
+                <p className="text-[11px] opacity-60">
+                  Métricas medidas em tempo real na sessão e servidor (sem dados simulados ou credenciais).
+                </p>
+              </div>
+              <div className="text-[11px] font-mono opacity-75">
+                Perfil: <span className="font-bold text-cyan-400">{engineTelemetry.deviceProfile.platform}</span> ({engineTelemetry.deviceProfile.hardwareTier}, máx {engineTelemetry.deviceProfile.maxSafeResolution}p, rede {engineTelemetry.deviceProfile.network.effectiveType})
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-black/25 space-y-0.5">
+                <div className="opacity-60 text-[11px]">Descoberta / Validação</div>
+                <div className="font-black text-base text-cyan-400">{engineTelemetry.totals.candidatesDiscovered}</div>
+                <div className="text-[11px] opacity-70">
+                  Identidade OK: {engineTelemetry.totals.candidatesIdentityVerified} • Prontas: {engineTelemetry.totals.candidatesTechnicallyReady}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-black/25 space-y-0.5">
+                <div className="opacity-60 text-[11px]">Reprodução Confirmada</div>
+                <div className="font-black text-base text-emerald-400">{engineTelemetry.totals.playbacksConfirmed}</div>
+                <div className="text-[11px] opacity-70">
+                  Estáveis: {engineTelemetry.totals.playbacksStable} • Fallbacks OK: {engineTelemetry.totals.fallbackRecoveries}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-black/25 space-y-0.5">
+                <div className="opacity-60 text-[11px]">Tempos Médios Reais</div>
+                <div className="font-black text-base text-amber-400">
+                  {engineTelemetry.averages.ttffMs > 0 ? `${engineTelemetry.averages.ttffMs}ms` : '—'}
+                </div>
+                <div className="text-[11px] opacity-70">
+                  TTFF real • Descoberta: {engineTelemetry.averages.discoveryMs}ms • Buffering: {(engineTelemetry.averages.bufferingRate * 100).toFixed(1)}%
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-black/25 space-y-0.5">
+                <div className="opacity-60 text-[11px]">Circuit Breakers & Rejeições</div>
+                <div className="font-black text-base text-rose-400">{engineTelemetry.activeCircuitBreakers.length}</div>
+                <div className="text-[11px] opacity-70">
+                  Rejeitadas: {engineTelemetry.totals.candidatesRejected} • Incomp.: {engineTelemetry.totals.candidatesIncompatible}
+                </div>
+              </div>
+            </div>
+
+            {engineTelemetry.activeCircuitBreakers.length > 0 && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs flex flex-wrap items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="font-bold text-amber-300">Circuit Breakers Ativos:</span>
+                {engineTelemetry.activeCircuitBreakers.map(cb => (
+                  <span key={cb.providerId} className="px-2 py-0.5 rounded-md bg-black/30 font-mono text-[11px]">
+                    {cb.providerId} ({cb.state}, falhas={cb.failureCount})
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {Object.keys(engineTelemetry.failuresByCategory).length > 0 && (
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                {Object.entries(engineTelemetry.failuresByCategory).map(([cat, count]) => (
+                  <span key={cat} className="px-2 py-1 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300 font-mono">
+                    {cat}: {count}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-[11px] text-left border-collapse">
+                <thead>
+                  <tr className="opacity-60 border-b border-gray-800">
+                    <th className="py-1.5 pr-2">Provedor</th>
+                    <th className="py-1.5 px-2">Hab.</th>
+                    <th className="py-1.5 px-2">Config.</th>
+                    <th className="py-1.5 px-2">Manifesto</th>
+                    <th className="py-1.5 px-2">/stream</th>
+                    <th className="py-1.5 px-2">Playbacks</th>
+                    <th className="py-1.5 pl-2">Circuit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {engineTelemetry.providers.map(p => (
+                    <tr key={p.providerId} className="border-b border-gray-800/40">
+                      <td className="py-1.5 pr-2 font-medium">{p.providerName}</td>
+                      <td className="py-1.5 px-2">{p.enabled ? 'Sim' : 'Não'}</td>
+                      <td className="py-1.5 px-2">{p.configured ? 'OK' : 'Pendente'}</td>
+                      <td className="py-1.5 px-2">{p.manifestValid ? 'Válido' : (p.manifestReachable ? 'Inválido' : '—')}</td>
+                      <td className="py-1.5 px-2">
+                        {p.isMetadataOnly ? 'Metadados' : (p.streamEndpointReachable === null ? '—' : (p.streamEndpointReachable ? 'Operacional' : 'Erro'))}
+                      </td>
+                      <td className="py-1.5 px-2 font-mono">{p.playbackConfirmedCount}</td>
+                      <td className="py-1.5 pl-2 font-mono">{p.circuitState}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
 

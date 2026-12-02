@@ -24,6 +24,7 @@ import { EpisodeLoadingGuard, buildEpisodeOwnerKey } from '../src/core/episodes/
 import { animeSeasonMappingService } from '../src/core/anime/animeSeasonMappingService';
 import { seriesSeasonMappingService } from '../src/core/series/seriesSeasonMappingService';
 import { sourceVerificationService, VerificationState, MSG_INCONCLUSIVE, MSG_UNAVAILABLE } from '../src/core/providers/sourceVerificationService';
+import { smartStreamOrchestrator } from '../src/core/stream-engine';
 import { watchPartyService } from '../src/core/watchparty/WatchPartyService';
 import { uiSoundService } from '../src/core/audio/uiSoundService';
 import { getRememberedSources, prioritizeRememberedSources, RememberedSource } from '../src/core/providers/sourceMemory';
@@ -239,6 +240,8 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   const [isLoadingStreams, setIsLoadingStreams] = useState(false);
   const [streamResolutionError, setStreamResolutionError] = useState<string | null>(null);
   const [verificationState, setVerificationState] = useState<VerificationState>('IDLE');
+  const [engineRequestId, setEngineRequestId] = useState<string>('');
+  const engineRequestIdRef = useRef<string>('');
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
   const [showWatchPartyModal, setShowWatchPartyModal] = useState(false);
   const isScheduledUnavailable = !catalogEligibilityService.isCatalogVisibleNow(item);
@@ -546,6 +549,10 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   useEffect(() => {
     return () => {
       if (closeTimeoutRef.current) clearTimeout(closeTimeoutRef.current);
+      if (engineRequestIdRef.current) {
+        smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Modal desmontado');
+        engineRequestIdRef.current = '';
+      }
     };
   }, []);
 
@@ -556,6 +563,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     uiSoundService.play('detailClose');
     playbackRequestIdRef.current++;
     cancelAllPendingRequests();
+    if (engineRequestIdRef.current) {
+      smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Modal fechado pelo usuário');
+      engineRequestIdRef.current = '';
+      setEngineRequestId('');
+    }
     if (loadingTraceIdRef.current) mediaLoadingTracker.endTrace(loadingTraceIdRef.current, 'CANCELLED');
     setIsClosing(true);
     tvNavigationManager.restoreFocusSnapshot(`card-${item.id}`);
@@ -605,6 +617,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     mobileFullscreenService.exitMobileFullscreen({ force: true }).catch(() => {});
     playbackRequestIdRef.current++;
     cancelAllPendingRequests();
+    if (engineRequestIdRef.current) {
+      smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Player encerrado pelo usuário');
+      engineRequestIdRef.current = '';
+      setEngineRequestId('');
+    }
     if (loadingTraceIdRef.current) mediaLoadingTracker.endTrace(loadingTraceIdRef.current, 'CANCELLED');
     const isTv = tvModeService.isTvMode() || location.pathname.startsWith('/tv');
     if (!playerOnly || !isTv) {
@@ -967,6 +984,14 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
       ? `${currentTargetItem.id}:movie`
       : `${currentTargetItem.id}:s${epParams?.season || 1}:e${epParams?.episode || 1}`;
 
+    // Cria sessão imutável no Smart Stream Engine (cancela automaticamente sessões obsoletas)
+    const engineSession = smartStreamOrchestrator.createSession(currentTargetItem, {
+      season: epParams?.season,
+      episode: epParams?.episode
+    });
+    engineRequestIdRef.current = engineSession.context.requestId;
+    setEngineRequestId(engineSession.context.requestId);
+
     // A recuperação automática da busca pertence ao mesmo clique do usuário.
     // Não a transforme em retry_playback, que marcaria a intro como já exibida.
     if (!isAutoRetry) {
@@ -1091,6 +1116,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
         epParams,
         {
           signal: playbackAbort.signal,
+          engineRequestId: engineSession.context.requestId,
           onStateChange: (state) => {
             if (currentRequestId === playbackRequestIdRef.current && !playbackAbort.signal.aborted) {
               setVerificationState(state);
@@ -1288,6 +1314,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
         onClick={() => {
           playbackRequestIdRef.current++;
           cancelAllPendingRequests();
+          if (engineRequestIdRef.current) {
+            smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Troca rápida para título semelhante');
+            engineRequestIdRef.current = '';
+            setEngineRequestId('');
+          }
           setIsPlaying(false);
           setResolvedStreams([]);
           setCurrentEpisodeParams(null);
@@ -1384,6 +1415,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               nextEpisodeInfo={nextEpisodeInfo}
               playbackSessionId={playbackSessionId}
               loadingTraceId={loadingTraceId}
+              engineRequestId={engineRequestId || undefined}
               navigationType={navigationType}
               initialPlayIntro={!sessionIntroPlayed}
               onIntroCompleted={() => {

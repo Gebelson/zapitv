@@ -125,7 +125,16 @@ export function createMetadataProxy(get = publicHttpGet) {
       if (!upstream.ok) {
         event.reason='UPSTREAM_HTTP';
         const status = [429,404,401,403].includes(upstream.status)?upstream.status:502;
-        return res.status(status).json({code:upstream.status===429?'RATE_LIMITED':[401,403].includes(upstream.status)?'AUTH_REQUIRED':'UPSTREAM_ERROR',status:upstream.status,error:'Metadados temporariamente indisponíveis.'});
+        const retryAfter = upstream.status === 429 ? upstream.headers.get('retry-after') : null;
+        if (retryAfter && /^[\w, :+-]{1,40}$/.test(retryAfter.trim())) {
+          res.setHeader('Retry-After', retryAfter.trim());
+        }
+        return res.status(status).json({
+          code:upstream.status===429?'RATE_LIMITED':[401,403].includes(upstream.status)?'AUTH_REQUIRED':'UPSTREAM_ERROR',
+          status:upstream.status,
+          ...(retryAfter ? { retryAfter: retryAfter.trim() } : {}),
+          error:'Metadados temporariamente indisponíveis.'
+        });
       }
       if(!jsonType){
         event.reason='CONTENT_TYPE_BLOCKED';

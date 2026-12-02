@@ -27,8 +27,9 @@ import { publicHttpGet, resolvePublicTarget } from "./src/server/security/public
 import { authenticateUser, extractSessionToken, getValidDatabase, requireAdmin } from "./src/server/auth/authMiddleware.ts";
 import { getAuthPolicy } from "./src/server/auth/authPolicyService.ts";
 import { validateSession } from "./src/server/auth/sessionService.ts";
-import { createMetadataProxy, metadataProxyDiagnosticsHandler, recordMetadataProxyPreflightFailure } from "./src/server/metadataProxy.ts";
+import { createMetadataProxy, getMetadataProxyDiagnostics, isAddonMetadataUrl, metadataProxyDiagnosticsHandler, recordMetadataProxyPreflightFailure } from "./src/server/metadataProxy.ts";
 import { authorizedAddonsRegistry, isAddonEligibleForStreams } from "./src/server/providers/authorizedAddonsRegistry.ts";
+import { parseRetryAfterMs } from "./src/core/stream-engine/providerScheduler.ts";
 import { epgSyncService } from "./src/server/livetv/epgSyncService.ts";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -748,15 +749,21 @@ function createApp() {
         return res.status(400).json({ error: "Protocolo inválido" });
       }
 
-      // Validação de SSRF e bloqueio prévio de destinos internos/privados
-      try {
-        await resolvePublicTarget(targetUrl);
-      } catch (error) {
-        recordMetadataProxyPreflightFailure(targetUrl, error, Date.now() - proxyStarted);
+      // Bloqueio instantâneo (sem consulta DNS externa) de hosts literais locais/privados (proteção SSRF)
+      const literalHost = parsed.hostname.toLowerCase();
+      const isLiteralPrivate =
+        literalHost === 'localhost' ||
+        literalHost.endsWith('.localhost') ||
+        literalHost.endsWith('.local') ||
+        literalHost.endsWith('.internal') ||
+        literalHost === 'metadata.google.internal' ||
+        /^(?:127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(?:1[6-9]|2\d|3[01])\.|\[?::1\]?$)/.test(literalHost);
+      if (isLiteralPrivate || parsed.username || parsed.password) {
+        recordMetadataProxyPreflightFailure(targetUrl, new Error('Destino não permitido'), Date.now() - proxyStarted);
         return res.status(502).json({ error: "Destino não permitido" });
       }
 
-      // Autenticação obrigatória para consumo do proxy de streaming quando a política global exigir
+      // Autenticação obrigatória antes de realizar consultas DNS ou requisições externas
       const policy = await getAuthPolicy();
       if (policy.mandatoryAuth) {
         const token = extractSessionToken(req);
@@ -776,6 +783,20 @@ function createApp() {
       if (!allowPublicRequest(`metadata:${req.ip || 'unknown'}`, 600)) {
         return res.status(429).set('Retry-After', '60').json({ error: 'Limite temporário de metadados excedido.' });
       }
+
+      // Rejeita origens não autorizadas ou requisições de mídia ANTES de executar DNS externo
+      if (!isAddonMetadataUrl(targetUrl) || req.headers.range) {
+        return metadataProxy(req, res);
+      }
+
+      // Validação completa de SSRF (resolução DNS + bloqueio de IPs privados/rebinding)
+      try {
+        await resolvePublicTarget(targetUrl);
+      } catch (error) {
+        recordMetadataProxyPreflightFailure(targetUrl, error, Date.now() - proxyStarted);
+        return res.status(502).json({ error: "Destino não permitido" });
+      }
+
       return metadataProxy(req, res);
     } catch {
       if (!res.headersSent) return res.status(502).json({ error: 'Falha ao consultar metadados.' });
@@ -802,12 +823,13 @@ function createApp() {
           isEligible,
           type: a.deliveryCapacity === 'METADATA_ONLY' ? 'metadata-addon' : 'stremio-addon',
           priority: a.priority ?? (addons.indexOf(a) + 1),
-          isPtBr: a.id.includes('dublado') || a.id.includes('pt-br') || a.id.includes('brazuca'),
-          status: a.healthState === 'STREAM_ENDPOINT_OPERATIONAL' ? 'online' : a.healthState === 'TEMPORARILY_UNAVAILABLE' ? 'checking' : 'offline',
+          isPtBr: /(?:dublado|pt-br|brazuca|froststream|fenixflix|magnetflix|cinema-aberto|blender-open|cinetorrent|my-cine)/i.test(a.id) || /pt-br|dublad|brazuca|nacional/i.test(a.name),
+          status: a.healthState === 'STREAM_ENDPOINT_OPERATIONAL' ? 'online' : a.healthState === 'TEMPORARILY_UNAVAILABLE' || a.healthState === 'RATE_LIMITED' ? 'checking' : 'offline',
           supportedMediaTypes: a.supportedTypes,
           healthState: a.healthState,
           deliveryCapacity: a.deliveryCapacity,
-          requiresConfig: a.requiresConfig
+          requiresConfig: a.requiresConfig,
+          healthDimensions: authorizedAddonsRegistry.getAddonDimensions(a)
         };
       }),
       syncedAt: new Date().toISOString()
@@ -858,20 +880,40 @@ function createApp() {
 
   app.get("/api/admin/providers/proxy-diagnostics", requireAdmin, metadataProxyDiagnosticsHandler);
 
-  // Diagnóstico administrativo de saúde e capacidades em tempo real
-  app.get("/api/admin/providers/health", requireAdmin, (_req, res) => {
-    const all = authorizedAddonsRegistry.getAllAddons();
+  // Diagnóstico administrativo de saúde e capacidades em tempo real (6 dimensões separadas — sem falso positivo por manifesto)
+  app.get("/api/admin/providers/health", requireAdmin, async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    await authorizedAddonsRegistry.loadPersistedConfig().catch(() => {});
+    const all = authorizedAddonsRegistry.getAllAddons().map(a => {
+      const dimensions = authorizedAddonsRegistry.getAddonDimensions(a);
+      return {
+        ...a,
+        healthDimensions: dimensions,
+        circuitBreakerOpen: authorizedAddonsRegistry.isCircuitBreakerOpen(a.id),
+        rateLimited: authorizedAddonsRegistry.isRateLimited(a.id) || a.healthState === 'RATE_LIMITED',
+        statusSource: dimensions.measured ? 'live_measured' : 'factory_default'
+      };
+    });
     const summary = {
       total: all.length,
+      measured: all.filter(a => a.healthDimensions.measured).length,
+      manifestValid: all.filter(a => a.healthDimensions.manifestValid).length,
+      streamEndpointOperational: all.filter(a => a.healthDimensions.streamEndpointReachable === true).length,
       operational: all.filter(a => a.healthState === 'STREAM_ENDPOINT_OPERATIONAL').length,
-      circuitBreakerOpen: all.filter(a => authorizedAddonsRegistry.isCircuitBreakerOpen(a.id)).length,
-      rateLimited: all.filter(a => a.healthState === 'RATE_LIMITED').length
+      playbackConfirmed: all.filter(a => a.healthDimensions.playbackConfirmedCount > 0).length,
+      metadataOnly: all.filter(a => a.deliveryCapacity === 'METADATA_ONLY').length,
+      configurationRequired: all.filter(a => a.requiresConfig || a.healthState === 'CONFIGURATION_REQUIRED').length,
+      circuitBreakerOpen: all.filter(a => a.circuitBreakerOpen).length,
+      rateLimited: all.filter(a => a.rateLimited).length
     };
-    return res.json({ providers: all, summary });
+    return res.json({ providers: all, summary, checkedAt: new Date().toISOString() });
   });
 
-  // Teste pontual sob demanda de manifesto e stream para um provedor
+  // Teste pontual sob demanda separando rigorosamente:
+  // (1) Manifesto acessível -> (2) Manifesto válido -> (3) Endpoint de stream acessível ->
+  // (4) Candidatos retornados -> (5) Candidatos tecnicamente compatíveis -> (6) Reprodução confirmada (sempre false em probe HTTP!)
   app.post("/api/admin/providers/test", requireAdmin, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     const { id } = req.body || {};
     if (!id || typeof id !== 'string') {
       return res.status(400).json({ error: "Campo 'id' do provedor é obrigatório" });
@@ -880,41 +922,261 @@ function createApp() {
     if (!addon) {
       return res.status(404).json({ error: "Provedor não encontrado" });
     }
+
+    const isMetadataOnly = addon.deliveryCapacity === 'METADATA_ONLY' || !addon.supportedResources.includes('stream');
+    if (addon.requiresConfig && !addon.baseUrl.includes('/stremio/') && addon.healthState === 'CONFIGURATION_REQUIRED') {
+      const dims = {
+        measured: true,
+        manifestReachable: false,
+        manifestValid: false,
+        streamEndpointReachable: null,
+        candidatesReturned: 0,
+        technicallyCompatibleCount: 0,
+        playbackConfirmedCount: 0,
+        lastErrorCategory: 'HTTP_AUTH',
+        lastErrorMessage: 'Requer chave de API ou URL de instância configurada externamente'
+      };
+      authorizedAddonsRegistry.updateAddonHealth(id, 'CONFIGURATION_REQUIRED', 'NOT_TESTED', false, dims);
+      return res.json({ id, success: false, healthState: 'CONFIGURATION_REQUIRED', dimensions: dims });
+    }
+
+    const isInternal = addon.baseUrl.startsWith('/');
+    const baseClean = addon.baseUrl.replace(/\/+$/, '');
+    const manifestUrl = isInternal
+      ? `http://127.0.0.1:${process.env.PORT || 4000}${baseClean}/manifest.json`
+      : `${baseClean}/manifest.json`;
+
+    const fetchEndpointSafely = async (target: string, timeoutMs = 5000) => {
+      if (isInternal) {
+        const resp = await fetch(target, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'application/json' } });
+        const ct = resp.headers.get('content-type') || '';
+        const text = await resp.text();
+        return { ok: resp.ok, status: resp.status, contentType: ct, retryAfter: resp.headers.get('retry-after'), text };
+      }
+      const resp = await publicHttpGet(target, { timeoutMs, headers: { Accept: 'application/json', 'Accept-Encoding': 'identity' } });
+      const ct = resp.headers.get('content-type') || '';
+      const text = await resp.text(512 * 1024);
+      return { ok: resp.ok, status: resp.status, contentType: ct, retryAfter: resp.headers.get('retry-after'), text };
+    };
+
+    const startTime = Date.now();
+    let manifestValidated = false;
     try {
-      const isInternal = addon.baseUrl.startsWith('/');
-      const targetUrl = isInternal
-        ? `http://127.0.0.1:${process.env.PORT || 4000}${addon.baseUrl}/manifest.json`
-        : `${addon.baseUrl}/manifest.json`;
-      const startTime = Date.now();
-      const testRes = await fetch(targetUrl, { signal: AbortSignal.timeout(5000) });
-      const latencyMs = Date.now() - startTime;
-      if (!testRes.ok) {
-        authorizedAddonsRegistry.updateAddonHealth(id, 'MANIFEST_UNREACHABLE', undefined, true);
+      const manifestResp = await fetchEndpointSafely(manifestUrl, 5000);
+      const manifestLatencyMs = Date.now() - startTime;
+
+      if (!manifestResp.ok) {
+        const retryAfterMs = manifestResp.status === 429 ? parseRetryAfterMs(manifestResp.retryAfter) : undefined;
+        const healthState =
+          manifestResp.status === 429 ? 'RATE_LIMITED' :
+          (manifestResp.status === 401 || manifestResp.status === 403) ? 'AUTH_REQUIRED' :
+          'MANIFEST_UNREACHABLE';
+        const dims = {
+          measured: true,
+          manifestReachable: manifestResp.status < 500,
+          manifestValid: false,
+          streamEndpointReachable: isMetadataOnly ? null : false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: manifestResp.status,
+          retryAfterMs,
+          latencyMs: manifestLatencyMs,
+          lastErrorCategory: healthState === 'RATE_LIMITED' ? 'HTTP_RATE_LIMITED' : healthState === 'AUTH_REQUIRED' ? 'HTTP_AUTH' : 'HTTP_SERVER_ERROR',
+          lastErrorMessage: `Manifesto retornou HTTP ${manifestResp.status}`
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, healthState, undefined, manifestResp.status >= 500 || manifestResp.status === 429, dims);
+        return res.json({ id, success: false, healthState, latencyMs: manifestLatencyMs, status: manifestResp.status, dimensions: dims });
+      }
+
+      let manifest: any = null;
+      try {
+        manifest = JSON.parse(manifestResp.text);
+      } catch {
+        manifest = null;
+      }
+      const manifestValid = Boolean(manifest && typeof manifest === 'object' && typeof manifest.id === 'string' && typeof manifest.name === 'string' && Array.isArray(manifest.resources));
+      if (!manifestValid) {
+        const dims = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: false,
+          streamEndpointReachable: isMetadataOnly ? null : false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: manifestResp.status,
+          latencyMs: manifestLatencyMs,
+          lastErrorCategory: 'MIME_INVALID',
+          lastErrorMessage: 'Manifesto JSON inválido ou fora do esquema Stremio'
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, 'MANIFEST_UNREACHABLE', undefined, true, dims);
+        return res.json({ id, success: false, healthState: 'MANIFEST_UNREACHABLE', latencyMs: manifestLatencyMs, dimensions: dims });
+      }
+
+      manifestValidated = true;
+      const manifestHasStream = manifest.resources.some((r: any) => r === 'stream' || (r && typeof r === 'object' && r.name === 'stream'));
+      if (isMetadataOnly || !manifestHasStream) {
+        const dims = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: true,
+          streamEndpointReachable: null,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: manifestResp.status,
+          latencyMs: manifestLatencyMs
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, 'MANIFEST_VALID', 'METADATA_ONLY', false, dims);
+        return res.json({
+          id,
+          success: true,
+          healthState: 'MANIFEST_VALID',
+          deliveryCapacity: 'METADATA_ONLY',
+          latencyMs: manifestLatencyMs,
+          manifest: { id: manifest.id, name: manifest.name, version: manifest.version },
+          dimensions: dims
+        });
+      }
+
+      // Etapa 2: Testa endpoint real /stream com título aberto/canônico compatível
+      const probeType = addon.supportedTypes.includes('movie') ? 'movie' : 'series';
+      const probeId = probeType === 'movie'
+        ? (isInternal && id !== 'zapitv-show-subtitle-pt-br' && id !== 'zapitv-mico-leao-dublado' ? 'tt2285752' : 'tt0050083')
+        : 'tt0903747:1:1';
+      const streamUrl = isInternal
+        ? `http://127.0.0.1:${process.env.PORT || 4000}${baseClean}/stream/${probeType}/${encodeURIComponent(probeId)}.json`
+        : `${baseClean}/stream/${probeType}/${encodeURIComponent(probeId)}.json`;
+
+      const streamResp = await fetchEndpointSafely(streamUrl, 5000);
+      const totalLatencyMs = Date.now() - startTime;
+
+      if (!streamResp.ok) {
+        const retryAfterMs = streamResp.status === 429 ? parseRetryAfterMs(streamResp.retryAfter) : undefined;
+        const healthState =
+          streamResp.status === 429 ? 'RATE_LIMITED' :
+          (streamResp.status === 401 || streamResp.status === 403) ? 'AUTH_REQUIRED' :
+          'STREAM_ENDPOINT_UNREACHABLE';
+        const dims = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: true,
+          streamEndpointReachable: false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: streamResp.status,
+          retryAfterMs,
+          latencyMs: totalLatencyMs,
+          lastErrorCategory: healthState === 'RATE_LIMITED' ? 'HTTP_RATE_LIMITED' : healthState === 'AUTH_REQUIRED' ? 'HTTP_AUTH' : 'HTTP_SERVER_ERROR',
+          lastErrorMessage: `Endpoint de stream retornou HTTP ${streamResp.status}`
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, healthState, undefined, streamResp.status >= 500 || streamResp.status === 429, dims);
+        return res.json({ id, success: false, healthState, latencyMs: totalLatencyMs, status: streamResp.status, dimensions: dims });
+      }
+
+      let streamPayload: any = null;
+      const streamCt = String((streamResp as any).contentType || '').toLowerCase();
+      const rawStreamText = String(streamResp.text || '').trim();
+      const streamLooksHtml =
+        streamCt.includes('text/html') ||
+        streamCt.includes('application/xhtml') ||
+        rawStreamText.toLowerCase().startsWith('<!doctype html') ||
+        rawStreamText.toLowerCase().startsWith('<html');
+
+      if (!streamLooksHtml) {
+        try {
+          streamPayload = JSON.parse(rawStreamText);
+        } catch {
+          streamPayload = null;
+        }
+      }
+
+      if (streamLooksHtml || !streamPayload || typeof streamPayload !== 'object' || !Array.isArray(streamPayload.streams)) {
+        const dims = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: true,
+          streamEndpointReachable: false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+          httpStatus: streamResp.status,
+          latencyMs: totalLatencyMs,
+          lastErrorCategory: 'MIME_INVALID',
+          lastErrorMessage: streamLooksHtml
+            ? 'Endpoint /stream retornou HTML em HTTP 200 (falso positivo bloqueado)'
+            : 'Endpoint /stream retornou payload JSON inválido ou sem array streams'
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, 'STREAM_ENDPOINT_UNREACHABLE', undefined, true, dims);
         return res.json({
           id,
           success: false,
-          healthState: 'MANIFEST_UNREACHABLE',
-          latencyMs,
-          status: testRes.status
+          healthState: 'STREAM_ENDPOINT_UNREACHABLE',
+          latencyMs: totalLatencyMs,
+          status: streamResp.status,
+          error: dims.lastErrorMessage,
+          dimensions: dims
         });
       }
-      const manifest = await testRes.json();
-      authorizedAddonsRegistry.updateAddonHealth(id, 'STREAM_ENDPOINT_OPERATIONAL', 'DIRECT_HTTP_AVAILABLE', false);
+
+      const streams = streamPayload.streams;
+      const hasDirectHttp = streams.some((s: any) => typeof s?.url === 'string' && /^https?:\/\//i.test(s.url) && !s.url.includes('127.0.0.1:11470'));
+      const hasTorrent = streams.some((s: any) => Boolean(s?.infoHash) || (typeof s?.url === 'string' && s.url.startsWith('magnet:')));
+      const technicallyCompatibleCount = streams.filter((s: any) =>
+        typeof s?.url === 'string' && /^https?:\/\//i.test(s.url) && !s.url.includes('127.0.0.1:11470') && !/\.html?(?:\?|$)/i.test(s.url)
+      ).length;
+
+      // Jamais sobrescreve TORRENT_ONLY como DIRECT_HTTP_AVAILABLE sem stream HTTP direto real;
+      // Jamais marca PLAYABLE_SOURCE_CONFIRMED apenas por retorno de endpoint JSON!
+      const nextCapacity =
+        hasDirectHttp ? 'DIRECT_HTTP_AVAILABLE' :
+        hasTorrent ? 'TORRENT_ONLY' :
+        addon.deliveryCapacity === 'TORRENT_ONLY' ? 'TORRENT_ONLY' :
+        'NO_RESULT_FOR_TEST';
+
+      const dims = {
+        measured: true,
+        manifestReachable: true,
+        manifestValid: true,
+        streamEndpointReachable: true,
+        candidatesReturned: streams.length,
+        technicallyCompatibleCount,
+        playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+        httpStatus: streamResp.status,
+        latencyMs: totalLatencyMs
+      };
+      authorizedAddonsRegistry.updateAddonHealth(id, 'STREAM_ENDPOINT_OPERATIONAL', nextCapacity, false, dims);
       return res.json({
         id,
         success: true,
         healthState: 'STREAM_ENDPOINT_OPERATIONAL',
-        latencyMs,
-        manifest: { id: manifest.id, name: manifest.name, version: manifest.version }
+        deliveryCapacity: nextCapacity,
+        latencyMs: totalLatencyMs,
+        manifest: { id: manifest.id, name: manifest.name, version: manifest.version },
+        dimensions: dims
       });
     } catch (err: any) {
-      authorizedAddonsRegistry.updateAddonHealth(id, 'TIMEOUT', undefined, true);
-      return res.json({
-        id,
-        success: false,
-        healthState: 'TIMEOUT',
-        error: err?.message
-      });
+      const msg = String(err?.message || 'Erro de rede');
+      const isTimeout = err?.name === 'AbortError' || err?.name === 'TimeoutError' || /timeout|timed out/i.test(msg);
+      const healthState = isTimeout
+        ? 'TIMEOUT'
+        : (manifestValidated ? 'STREAM_ENDPOINT_UNREACHABLE' : 'MANIFEST_UNREACHABLE');
+      const dims = {
+        measured: true,
+        manifestReachable: manifestValidated,
+        manifestValid: manifestValidated,
+        streamEndpointReachable: isMetadataOnly ? null : false,
+        candidatesReturned: 0,
+        technicallyCompatibleCount: 0,
+        playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+        latencyMs: Date.now() - startTime,
+        lastErrorCategory: isTimeout ? 'TIMEOUT' : (/enotfound|dns/i.test(msg) ? 'DNS_FAILURE' : 'TRANSIENT_NETWORK'),
+        lastErrorMessage: msg
+      };
+      authorizedAddonsRegistry.updateAddonHealth(id, healthState, undefined, true, dims);
+      return res.json({ id, success: false, healthState, error: msg, dimensions: dims });
     }
   });
 
@@ -1059,29 +1321,34 @@ function createApp() {
         });
       }
 
-      // Verificar status de erro HTTP (404, 5xx)
-      // Nota: muitos CDNs de streaming (Cloudflare, Akamai, Bunny) rejeitam probes com 405 (Method Not Allowed)
-      // ou 403 (anti-probe/anti-hotlink de IP de servidor), mas reproduzem normalmente no navegador do usuário.
-      if (status === 403 || status === 405) {
+      // Verificar status de erro HTTP: classifica 401/403/404/415/429/5xx sem mascarar falhas de autenticação como válidas
+      if (status === 405) {
         const result = {
           valid: true,
           provisional: true,
           status,
           url: targetUrl,
           finalUrl,
-          reason: `Fonte aceita provisoriamente (Status HTTP ${status} não impede reprodução no navegador)`
+          reason: `Fonte aceita provisoriamente (Status HTTP 405 em sonda Range não impede reprodução no navegador)`
         };
         cacheStreamValidation(cacheKey, result);
         return res.json(result);
       }
 
       if (status >= 400 && status !== 416) {
+        const failureCategory =
+          status === 401 || status === 403 ? 'HTTP_AUTH' :
+          status === 404 || status === 410 ? 'HTTP_NOT_FOUND' :
+          status === 415 ? 'HTTP_UNSUPPORTED_MEDIA' :
+          status === 429 ? 'HTTP_RATE_LIMITED' :
+          status >= 500 ? 'HTTP_SERVER_ERROR' : 'ORIGIN_UNAVAILABLE';
         const result = {
           valid: false,
           status,
+          failureCategory,
           url: targetUrl,
           finalUrl,
-          reason: `Erro HTTP ${status} retornado pelo servidor`
+          reason: `Erro HTTP ${status} retornado pelo servidor (${failureCategory})`
         };
         cacheStreamValidation(cacheKey, result);
         return res.json(result);
@@ -1091,6 +1358,8 @@ function createApp() {
       const buffer = await response.arrayBuffer();
       const text = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
       const lowerText = text.toLowerCase();
+      const acceptRanges = (response.headers.get("accept-ranges") || "").toLowerCase();
+      const supportsRange = status === 206 || acceptRanges.includes("bytes");
 
       const PARKING_SIGNATURES = [
         "this page has been created by parklogic",
@@ -1111,6 +1380,7 @@ function createApp() {
           return res.json({
             valid: false,
             isParked: true,
+            failureCategory: 'SECURITY_BLOCKED',
             status,
             url: targetUrl,
             finalUrl,
@@ -1119,28 +1389,40 @@ function createApp() {
         }
       }
 
-      // Validação de Manifesto HLS
+      // Rejeitar terminantemente qualquer resposta HTML disfarçada de vídeo ou manifesto (mesmo em HTTP 200)
+      const bodyLooksLikeHtml =
+        contentType.includes("text/html") ||
+        contentType.includes("application/xhtml") ||
+        lowerText.trimStart().startsWith("<!doctype html") ||
+        lowerText.trimStart().startsWith("<html");
+      if (bodyLooksLikeHtml) {
+        const result = {
+          valid: false,
+          isManifestValid: false,
+          failureCategory: 'MIME_INVALID',
+          status,
+          url: targetUrl,
+          finalUrl,
+          contentType,
+          reason: "Resposta HTML recebida em vez de mídia reproduzível (HLS/MP4/WebM)."
+        };
+        cacheStreamValidation(cacheKey, result);
+        return res.json(result);
+      }
+
+      // Validação de Manifesto HLS (exige #EXTM3U mesmo quando content-type é octet-stream)
       const isHls = expectedType === "hls" || probeUrl.includes(".m3u8") || contentType.includes("mpegurl");
       if (isHls) {
-        if (contentType.includes("text/html") && !text.includes("#EXTM3U")) {
-          return res.json({
-            valid: false,
-            isManifestValid: false,
-            status,
-            url: targetUrl,
-            finalUrl,
-            reason: "Resposta HTML recebida quando se esperava manifesto HLS (.m3u8)"
-          });
-        }
-
         const hasValidM3uHeader = text.trimStart().startsWith("#EXTM3U");
-        if (!hasValidM3uHeader && !contentType.includes("octet-stream") && !contentType.includes("video/")) {
+        if (!hasValidM3uHeader) {
           return res.json({
             valid: false,
             isManifestValid: false,
+            failureCategory: 'MIME_INVALID',
             status,
             url: targetUrl,
             finalUrl,
+            contentType,
             reason: "Manifesto HLS inválido (cabeçalho #EXTM3U ausente)"
           });
         }
@@ -1151,32 +1433,22 @@ function createApp() {
           url: targetUrl,
           finalUrl,
           contentType,
-          isManifestValid: true
+          supportsRange,
+          isManifestValid: true,
+          bodySnippet: text.slice(0, 2048)
         };
         cacheStreamValidation(cacheKey, result);
         return res.json(result);
       }
 
-      // Rejeitar terminantemente qualquer resposta HTML ou embed publicitário
-      if (contentType.includes("text/html")) {
-        const result = {
-          valid: false,
-          status,
-          url: targetUrl,
-          finalUrl,
-          reason: "Resposta HTML recebida. Rejeitado: Apenas transmissões nativas diretas de vídeo (HLS/MP4/WebM) são autorizadas. Players externos com anúncios ou iframes são proibidos."
-        };
-        cacheStreamValidation(cacheKey, result);
-        return res.json(result);
-      }
-
-      // Stream de vídeo nativo direto validado com sucesso
+      // Stream de vídeo nativo direto validado tecnicamente (confirmação final pertence ao player)
       const result = {
         valid: true,
         status,
         url: targetUrl,
         finalUrl,
-        contentType
+        contentType,
+        supportsRange
       };
       cacheStreamValidation(cacheKey, result);
       return res.json(result);
@@ -1379,15 +1651,31 @@ function createApp() {
     }
   });
 
-  // Endpoints administrativos de Diagnóstico do Catálogo
+  // Endpoints administrativos de Diagnóstico do Catálogo e do Smart Stream Engine (dados reais sanitizados)
   app.get("/api/catalog/diagnostic", requireAdmin, (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "no-store");
+    const addons = authorizedAddonsRegistry.getAllAddons();
+    const proxyDiag = getMetadataProxyDiagnostics();
     return res.status(200).json({
       status: "ok",
+      engine: "ZapiTV Smart Stream Engine",
       timestamp: new Date().toISOString(),
       message: "Painel de Diagnóstico do Catálogo operacional.",
       authorizedAdmin: res.locals.actorUid || (_req as any).user?.email || "admin",
+      providersSummary: {
+        configured: addons.length,
+        enabled: addons.filter(a => a.healthState !== 'DISABLED' && a.deliveryCapacity !== 'METADATA_ONLY').length,
+        measured: addons.filter(a => authorizedAddonsRegistry.getAddonDimensions(a).measured).length,
+        metadataOnly: addons.filter(a => a.deliveryCapacity === 'METADATA_ONLY').length,
+        requiresConfig: addons.filter(a => a.requiresConfig).length,
+        circuitBreakersOpen: addons.filter(a => authorizedAddonsRegistry.isCircuitBreakerOpen(a.id)).length,
+        rateLimited: addons.filter(a => authorizedAddonsRegistry.isRateLimited(a.id) || a.healthState === 'RATE_LIMITED').length
+      },
+      proxySummary: {
+        recordedEvents: proxyDiag.events.length,
+        droppedEvents: proxyDiag.dropped
+      }
     });
   });
 
