@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
-import { chromium, type Browser } from 'playwright';
+import { preview } from 'vite';
+import { chromium, type Browser, type Page } from 'playwright';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,23 +28,32 @@ const mockProfile = {
   isDefault: true
 };
 
+async function expectFocus(page: Page, key: string) {
+  await page.locator(`[data-focus-key="${key}"][data-tv-focused="true"]`).waitFor({ timeout: 10000 });
+}
+
+async function pressAndFocus(page: Page, command: string, key: string) {
+  await page.keyboard.press(command);
+  await expectFocus(page, key);
+}
+
 async function run() {
   console.log('=== TEST SUITE: ZapiTV | TV Behavioral Spatial Navigation (Playwright) ===\n');
 
-  let simulatedSessionActive = false;
+  const pageErrors: string[] = [];
 
   const repoRoot = path.resolve(__dirname, '..');
   // Inicia servidor Vite com API simulada exclusivamente no servidor de testes
-  const server = await createServer({
+  const server = await preview({
     root: repoRoot,
     configFile: path.resolve(repoRoot, 'vite.config.ts'),
     appType: 'spa',
-    server: { port: 0, host: '127.0.0.1' },
+    preview: { port: 0, host: '127.0.0.1' },
     logLevel: 'error',
     plugins: [
       {
         name: 'test-mock-api-middleware',
-        configureServer(viteDev) {
+        configurePreviewServer(viteDev) {
           viteDev.middlewares.use((req, res, next) => {
             const rawUrl = req.originalUrl || req.url || '';
             const pathname = new URL(rawUrl, 'http://127.0.0.1').pathname;
@@ -64,7 +73,7 @@ async function run() {
             if (pathname.startsWith('/api/auth/me')) {
               const cookieHeader = req.headers.cookie || '';
               const hasCookie = cookieHeader.includes('zapitv_session=mock-tv-token');
-              if (simulatedSessionActive || hasCookie) {
+              if (hasCookie) {
                 res.statusCode = 200;
                 return res.end(JSON.stringify({
                   authenticated: true,
@@ -87,7 +96,7 @@ async function run() {
 
             // 3. Rota de login
             if (pathname.startsWith('/api/auth/login')) {
-              simulatedSessionActive = true;
+
               res.setHeader('Set-Cookie', 'zapitv_session=mock-tv-token; Path=/; HttpOnly; SameSite=Lax');
               res.statusCode = 200;
               return res.end(JSON.stringify({
@@ -120,8 +129,8 @@ async function run() {
             if (pathname.startsWith('/api/device-auth/poll')) {
               res.statusCode = 200;
               return res.end(JSON.stringify({
-                status: simulatedSessionActive ? 'approved' : 'pending',
-                user: simulatedSessionActive ? mockUser : null
+                status: 'pending',
+                user: null
               }));
             }
 
@@ -149,18 +158,18 @@ async function run() {
     ]
   });
 
-  await server.listen();
+
   const address = server.httpServer!.address();
   assert.ok(address && typeof address !== 'string');
   const baseUrl = `http://127.0.0.1:${address.port}`;
   console.log(`✓ Servidor Vite de testes com API integrada ativo em: ${baseUrl}\n`);
 
   // Lança o Chromium estritamente sem flags que mascaram segurança
-  const browser: Browser = await chromium.launch({
-    headless: true
-  });
-
+  let browser: Browser | undefined;
   try {
+    browser = await chromium.launch({
+      headless: true
+    });
     // =========================================================================
     // PARTE 1: VIEWPORT 960x540 (Fire TV Stick / Silk Browser)
     // =========================================================================
@@ -173,7 +182,9 @@ async function run() {
       hasTouch: false
     });
 
+    await fireContext.route('**/*', route => new URL(route.request().url()).origin === baseUrl ? route.continue() : route.abort());
     const firePage = await fireContext.newPage();
+    firePage.on('pageerror', error => pageErrors.push(error.message));
 
     // 1.1 Login e carregamento assíncrono do perfil
     console.log('1.1 Testando login e carregamento assíncrono de perfil na tela de ativação da TV...');
@@ -195,16 +206,7 @@ async function run() {
 
     // Recarrega /tv com sessão ativa estabelecida
     await firePage.goto(`${baseUrl}/tv`, { waitUntil: 'domcontentloaded' });
-    await firePage.waitForTimeout(1500);
-
-    // 1.2 Estabelecimento do foco inicial sem cliques manuais
-    console.log('1.2 Validando estabelecimento determinístico do foco inicial...');
-    const initialFocusKey = await firePage.evaluate(() => {
-      const el = document.querySelector('[data-tv-focused="true"]');
-      return el ? el.getAttribute('data-focus-key') : null;
-    });
-    console.log(`  -> Foco inicial detectado: "${initialFocusKey}"`);
-    assert.equal(initialFocusKey, 'tv-hero-play', 'Foco inicial automático deve ser tv-hero-play');
+    await expectFocus(firePage, 'tv-hero-play');
 
     // 1.3 Ausência de foco preso em elementos invisíveis
     const isHeroPlayVisible = await firePage.evaluate(() => {
@@ -216,56 +218,12 @@ async function run() {
     });
     assert.ok(isHeroPlayVisible, 'tv-hero-play deve estar plenamente visível e navegável');
 
-    // 1.4 Navegação direcional com ArrowRight, ArrowLeft, ArrowUp e ArrowDown
-    console.log('1.4 Testando navegação direcional D-pad (Right, Left, Up, Down)...');
-    
-    // ArrowRight: de tv-hero-play para tv-hero-details
-    await firePage.keyboard.press('ArrowRight');
-    await firePage.waitForTimeout(200);
-    const focusedAfterRight = await firePage.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Após ArrowRight: "${focusedAfterRight}"`);
-    assert.equal(focusedAfterRight, 'tv-hero-details', 'ArrowRight deve mover o foco para tv-hero-details');
-
-    // ArrowLeft: volta para tv-hero-play
-    await firePage.keyboard.press('ArrowLeft');
-    await firePage.waitForTimeout(200);
-    const focusedAfterLeft = await firePage.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Após ArrowLeft: "${focusedAfterLeft}"`);
-    assert.equal(focusedAfterLeft, 'tv-hero-play', 'ArrowLeft deve mover o foco de volta para tv-hero-play');
-
-    // ArrowUp: sobe para o cabeçalho (tv-nav-home)
-    await firePage.keyboard.press('ArrowUp');
-    await firePage.waitForTimeout(200);
-    const focusedAfterUp = await firePage.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Após ArrowUp: "${focusedAfterUp}"`);
-    assert.equal(focusedAfterUp, 'tv-nav-home', 'ArrowUp deve mover o foco para tv-nav-home no cabeçalho');
-
-    // ArrowDown: desce de volta para tv-hero-play
+    await pressAndFocus(firePage, 'ArrowRight', 'tv-hero-details');
+    await pressAndFocus(firePage, 'ArrowLeft', 'tv-hero-play');
+    await pressAndFocus(firePage, 'ArrowUp', 'tv-nav-home');
+    await pressAndFocus(firePage, 'ArrowDown', 'tv-hero-play');
     await firePage.keyboard.press('ArrowDown');
-    await firePage.waitForTimeout(200);
-    const focusedAfterDownToHero = await firePage.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Após ArrowDown: "${focusedAfterDownToHero}"`);
-    assert.equal(focusedAfterDownToHero, 'tv-hero-play', 'ArrowDown deve retornar o foco para tv-hero-play');
-
-    // ArrowDown novamente: desce para o primeiro carrossel de conteúdo
-    await firePage.keyboard.press('ArrowDown');
-    await firePage.waitForTimeout(300);
-    const focusedInCarousel = await firePage.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Após segundo ArrowDown (carrossel): "${focusedInCarousel}"`);
-    assert.ok(
-      focusedInCarousel && (focusedInCarousel.startsWith('tv-card-') || focusedInCarousel.includes('card') || focusedInCarousel.startsWith('row-')),
-      `Segundo ArrowDown deve mover o foco para um carrossel ou card, obtido: "${focusedInCarousel}"`
-    );
+    await firePage.locator('[data-focus-key^="row-"][data-tv-focused="true"]').first().waitFor();
 
     // =========================================================================
     // PARTE 2: VIEWPORT 1920x1080 (Smart TV Full HD), Detalhes e Botão Voltar
@@ -286,96 +244,26 @@ async function run() {
       path: '/'
     }]);
 
+    await tv1080Context.route('**/*', route => new URL(route.request().url()).origin === baseUrl ? route.continue() : route.abort());
     const tv1080Page = await tv1080Context.newPage();
+    tv1080Page.on('pageerror', error => pageErrors.push(error.message));
     await tv1080Page.goto(`${baseUrl}/tv`, { waitUntil: 'domcontentloaded' });
-    await tv1080Page.waitForTimeout(1500);
-
-    // 2.1 Confirma foco inicial em 1080p
-    const focus1080 = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Foco inicial em 1080p: "${focus1080}"`);
-    assert.equal(focus1080, 'tv-hero-play', 'Foco inicial em 1080p deve ser tv-hero-play');
-
-    // Move para tv-hero-details
-    await tv1080Page.keyboard.press('ArrowRight');
-    await tv1080Page.waitForTimeout(200);
-
-    // 2.2 Abertura de detalhes com Enter
-    console.log('2.2 Testando abertura do modal de detalhes cinematográfico com Enter...');
+    await expectFocus(tv1080Page, 'tv-hero-play');
+    await pressAndFocus(tv1080Page, 'ArrowRight', 'tv-hero-details');
     await tv1080Page.keyboard.press('Enter');
-    await tv1080Page.waitForTimeout(500);
+    await tv1080Page.locator('[data-focus-key="tv-details-play"][data-tv-focused="true"], [data-focus-key="tv-details-list"][data-tv-focused="true"]').first().waitFor();
+    await pressAndFocus(tv1080Page, 'Escape', 'tv-hero-details');
+    await tv1080Page.locator('[data-focus-key="tv-details-play"]').waitFor({ state: 'detached' });
 
-    const isModalOpen = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-testid="tv-details-modal"]') !== null ||
-        document.querySelector('[data-focus-key="tv-details-play"]') !== null;
-    });
-    console.log(`  -> Modal de detalhes aberto: ${isModalOpen}`);
-    assert.ok(isModalOpen, 'Pressionar Enter em tv-hero-details deve abrir o modal de detalhes');
-
-    const focusInsideModal = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Foco interno no modal: "${focusInsideModal}"`);
-    assert.ok(
-      focusInsideModal && (focusInsideModal === 'tv-details-play' || focusInsideModal === 'tv-details-list'),
-      'O foco deve estar no botão de ação do modal de detalhes'
-    );
-
-    // 2.3 Fechamento do modal com Escape/Back e restauração de foco
-    console.log('2.3 Testando fechamento do modal com Escape (Back) e restauração do foco anterior...');
-    await tv1080Page.keyboard.press('Escape');
-    await tv1080Page.waitForTimeout(300);
-
-    const isModalDismissed = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-focus-key="tv-details-play"]') === null;
-    });
-    assert.ok(isModalDismissed, 'Pressionar Escape deve fechar o modal de detalhes');
-
-    const focusAfterModalClose = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Foco restaurado após fechamento do modal: "${focusAfterModalClose}"`);
-    assert.equal(focusAfterModalClose, 'tv-hero-details', 'Foco deve ser restaurado para o elemento pré-modal (tv-hero-details)');
-
-    // 2.4 Navegação entre páginas sem perda de foco
-    console.log('2.4 Testando transição entre abas (Início -> Filmes) sem perda de foco...');
-    // Sobe para o cabeçalho
-    await tv1080Page.keyboard.press('ArrowUp');
-    await tv1080Page.waitForTimeout(200);
-
-    const focusedInHeader = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    assert.equal(focusedInHeader, 'tv-nav-home', 'Deve focar no link Início do cabeçalho');
-
-    // Navega para a aba Filmes com ArrowRight
-    await tv1080Page.keyboard.press('ArrowRight');
-    await tv1080Page.waitForTimeout(200);
-
-    const focusedMoviesTab = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    assert.equal(focusedMoviesTab, 'tv-nav-movies', 'ArrowRight deve selecionar a aba Filmes');
-
-    // Desce para o catálogo de Filmes com ArrowDown
-    await tv1080Page.keyboard.press('ArrowDown');
-    await tv1080Page.waitForTimeout(300);
-
-    const focusedInMoviesCatalog = await tv1080Page.evaluate(() => {
-      return document.querySelector('[data-tv-focused="true"]')?.getAttribute('data-focus-key');
-    });
-    console.log(`  -> Foco no catálogo de Filmes: "${focusedInMoviesCatalog}"`);
-    assert.ok(
-      focusedInMoviesCatalog && focusedInMoviesCatalog !== 'BODY' && focusedInMoviesCatalog !== 'null',
-      'Foco deve se manter ativo no catálogo da nova aba sem se perder no BODY'
-    );
-
-    console.log('\n========================================================================');
-    console.log('✓ TODOS OS 9 CENÁRIOS COMPORTAMENTAIS DE TV FORAM APROVADOS COM SUCESSO!');
-    console.log('========================================================================\n');
+    await pressAndFocus(tv1080Page, 'ArrowUp', 'tv-nav-home');
+    await pressAndFocus(tv1080Page, 'ArrowRight', 'tv-nav-movies');
+    await tv1080Page.keyboard.press('Enter');
+    await tv1080Page.locator('[data-focus-key="tv-nav-movies"][data-tv-active="true"]').waitFor();
+    await pressAndFocus(tv1080Page, 'ArrowDown', 'tv-hero-play');
+    assert.deepEqual(pageErrors, [], 'A aplicação não deve gerar exceções no navegador.');
+    console.log('✓ Navegação por D-Pad aprovada no bundle compilado para as duas viewports.');
   } finally {
-    await browser.close();
+    await browser?.close();
     await server.close();
   }
 }

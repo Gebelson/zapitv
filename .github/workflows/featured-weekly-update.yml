@@ -17,21 +17,18 @@ jobs:
           APP_URL: ${{ secrets.ZAPITV_URL || 'https://zapitv-stream.vercel.app' }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
-          if [ -z "$CRON_SECRET" ]; then
-            echo "Aviso: CRON_SECRET não configurado. Tentando acionamento com token padrão..."
+          if [ -z "${CRON_SECRET//[[:space:]]/}" ]; then
+            echo "::error::Configure CRON_SECRET no GitHub Actions com o mesmo valor usado pela função na Vercel."
+            exit 1
           fi
           echo "Disparando atualização dos rankings Em Destaque (Filmes, Séries e Animes)..."
-          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST "${APP_URL}/api/featured/cron" \
+          HTTP_STATUS=$(curl --silent --show-error --max-time 70 --output "$RUNNER_TEMP/rankings.json" --write-out '%{http_code}' -X POST "${APP_URL%/}/api/featured/cron" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer ${CRON_SECRET}")
           
-          HTTP_BODY=$(echo "$RESPONSE" | sed '$d')
-          HTTP_STATUS=$(echo "$RESPONSE" | tail -n1)
-          
           echo "Status HTTP: $HTTP_STATUS"
-          echo "Resposta: $HTTP_BODY"
           
-          if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
+          if [[ "$HTTP_STATUS" == 2?? ]] && jq -e '.success == true' "$RUNNER_TEMP/rankings.json" >/dev/null; then
             echo "Rankings mensais e semanais atualizados e persistidos com sucesso!"
             exit 0
           else

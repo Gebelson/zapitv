@@ -18,7 +18,7 @@ import { ContentItem, ContentType } from '../../../types';
 import { theatricalFilterService, TheatricalStatus } from './theatricalFilterService';
 import { VERIFIED_OPEN_ITEMS } from './verifiedCatalog';
 import { mediaAvailabilityIndex } from './MediaAvailabilityIndex';
-import { providerRegistry } from '../providers/providerRegistry';
+import { providerRegistry, type ProviderAttemptDetail } from '../providers/providerRegistry';
 import { streamValidator } from '../providers/streamValidator';
 import { canonicalIdentityService } from '../identity/canonicalIdentity';
 import { adultContentService } from '../adult/AdultContentService';
@@ -171,7 +171,6 @@ class CatalogEligibilityService {
   private constructor() {
     this.loadFromStorage();
     this.seedVerifiedOpenItems();
-    this.setupScheduledVisibilityWatcher();
   }
 
   public static getInstance(): CatalogEligibilityService {
@@ -363,17 +362,13 @@ class CatalogEligibilityService {
                 purged = true;
                 continue;
               }
-              // Regra definitiva P0: descarte imediato de falso-negativos persistidos em storage.
-              // Conteúdos lançados NUNCA devem permanecer bloqueados no catálogo por indisponibilidade transitória.
-              if (rec.playbackStatus === 'UNAVAILABLE_CONFIRMED' || rec.isPubliclyPlayable === false) {
-                if (!rec.year || Number(rec.year) <= new Date().getFullYear()) {
-                  rec.playbackStatus = 'AVAILABLE';
-                  rec.isPubliclyPlayable = true;
-                  purged = true;
-                }
-              }
-              if (rec.expiresAt && rec.expiresAt < now) {
+              // Older versions promoted released titles with zero sources during hydration.
+              if ((rec.expiresAt && rec.expiresAt < now) ||
+                  (rec.playbackStatus === 'AVAILABLE' && rec.validSourceCount === 0)) {
                 rec.playbackStatus = 'EXPIRED';
+                rec.isPubliclyPlayable = false;
+              } else if (rec.playbackStatus !== 'AVAILABLE') {
+                rec.isPubliclyPlayable = false;
               }
               this.records.set(rec.canonicalId, rec);
             }
@@ -700,17 +695,32 @@ class CatalogEligibilityService {
         hasOriginalAudio = true;
       } else {
         // Consulta provedores reais
+        const attempts = new Map<string, ProviderAttemptDetail>();
+        const controller = new AbortController();
+        let deadline: ReturnType<typeof setTimeout> | undefined;
         try {
           const streams = await Promise.race([
             providerRegistry.resolveStreams(
               mediaType,
-              { id: item.id, imdbId: item.imdbId, tmdbId: item.tmdbId, title: item.title },
-              isSeries || isAnime ? { season: 1, episode: 1 } : undefined
+              { id: item.id, imdbId: item.imdbId, tmdbId: item.tmdbId, title: item.title, originalTitle: item.originalTitle, year: item.year },
+              isSeries || isAnime ? { season: 1, episode: 1 } : undefined,
+              { signal: controller.signal, onProviderResult: detail => attempts.set(detail.providerId, detail) }
             ),
-            new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_PROVIDERS')), 8000))
+            new Promise<never>((_, reject) => {
+              deadline = setTimeout(() => {
+                reject(new Error('TIMEOUT_PROVIDERS'));
+                controller.abort();
+              }, 8000);
+            })
           ]);
 
           candidateSourceCount = streams.length;
+          for (const detail of attempts.values()) {
+            providersChecked.push(detail.providerName);
+            if (detail.isTimeout || (detail.outcome !== 'SUCCESS_EMPTY' && detail.outcome !== 'SUCCESS_WITH_STREAMS')) {
+              providersFailed.push(detail.providerName);
+            }
+          }
 
           // Validação rigorosa de cada fonte candidata
           const validStreams: any[] = [];
@@ -759,6 +769,9 @@ class CatalogEligibilityService {
                 hasPtBrAudio
               });
             }
+          } else if (providersFailed.length || (!attempts.size && !streams.length)) {
+            playbackStatus = 'TEMPORARY_ERROR';
+            rejectionReasons.push('Consulta de fontes inconclusiva');
           } else {
             playbackStatus = 'UNAVAILABLE_CONFIRMED';
             rejectionReasons.push('Nenhuma fonte válida ou autorizada encontrada nos provedores');
@@ -766,12 +779,12 @@ class CatalogEligibilityService {
         } catch (err: any) {
           playbackStatus = 'TEMPORARY_ERROR';
           rejectionReasons.push(`Erro temporário de consulta: ${err.message || 'Timeout'}`);
+        } finally {
+          clearTimeout(deadline);
         }
       }
 
-      const isPubliclyPlayable = (
-        releaseStatus === 'RELEASED' || itemYear <= currentYear
-      );
+      const isPubliclyPlayable = playbackStatus === 'AVAILABLE' && validSourceCount > 0;
 
       const record: MediaEligibilityRecord = {
         canonicalId: key,
@@ -814,6 +827,8 @@ class CatalogEligibilityService {
         });
       } else if (playbackStatus === 'UNAVAILABLE_CONFIRMED') {
         mediaAvailabilityIndex.markUnavailableConfirmed(key, mediaType, providersChecked, item.title);
+      } else if (playbackStatus === 'TEMPORARY_ERROR') {
+        mediaAvailabilityIndex.markTemporaryError(key, mediaType, rejectionReasons.join('; '), providersChecked);
       }
 
       this.notify();
@@ -982,51 +997,41 @@ class CatalogEligibilityService {
   }
 
 
-  private autoUnlocked = false;
-  private autoUnlockTimer: any = null;
+  private watchingScheduledVisibility = false;
 
-  public invalidateScheduledItemCaches(item?: ContentItem): void {
-    const keysToPurge = [
-      'movie-a-odisseia-2026', 'tt33764258', 'tmdb-1368337',
-      'movie-resident-evil-2026', 'tt13000574', 'tmdb-1423191', '1423191'
-    ];
+  public invalidateScheduledItemCaches(item?: ContentItem, before = Infinity): void {
+    const keysToPurge = TEMPORARILY_LOCKED_RELEASES.flatMap(release => release.aliases);
     if (item?.id) keysToPurge.push(item.id.toLowerCase());
     if (item?.imdbId) keysToPurge.push(item.imdbId.toLowerCase());
     if (item?.tmdbId) keysToPurge.push(`tmdb-${item.tmdbId}`);
 
     for (const k of keysToPurge) {
-      this.records.delete(k);
+      const record = this.records.get(k);
+      if (record && (record.checkedAt || 0) < before) this.records.delete(k);
     }
     this.saveToStorage();
 
-    theatricalFilterService.clearCacheForKeys(keysToPurge);
+    theatricalFilterService.clearCacheForKeys(keysToPurge, before);
     this.notifyListeners();
   }
 
   public setupScheduledVisibilityWatcher(): void {
+    if (this.watchingScheduledVisibility) return;
+    this.watchingScheduledVisibility = true;
     const targetEpoch = Date.parse('2026-11-20T00:00:00-03:00');
-    
+
     const checkAndTrigger = () => {
-      const now = trustedTimeService.getNow();
-      if (now >= targetEpoch) {
-        if (!this.autoUnlocked) {
-          this.autoUnlocked = true;
-          this.invalidateScheduledItemCaches();
-        }
-      } else {
-        this.autoUnlocked = false;
+      const remaining = targetEpoch - trustedTimeService.getNow();
+      if (remaining <= 0) {
+        this.invalidateScheduledItemCaches(undefined, targetEpoch);
+      } else if (typeof window !== 'undefined') {
+        // Recheck the server-adjusted clock while the release is pending.
+        window.setTimeout(checkAndTrigger, Math.min(remaining, 30_000));
       }
     };
 
     checkAndTrigger();
 
-    if (typeof window !== 'undefined') {
-      const diff = targetEpoch - trustedTimeService.getNow();
-      if (diff > 0 && diff < 2147483600) {
-        this.autoUnlockTimer = setTimeout(checkAndTrigger, diff);
-      }
-      setInterval(checkAndTrigger, 30 * 1000);
-    }
   }
 
   public notifyListeners(): void {

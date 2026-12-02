@@ -10,6 +10,7 @@ import { monthlyFeaturedRankingService } from "./src/core/rankings/MonthlyFeatur
 import { weeklyFeaturedScheduler } from "./src/core/rankings/WeeklyFeaturedScheduler.ts";
 import { imdbWeeklyRankingService } from "./src/core/rankings/IMDbWeeklyRankingService.ts";
 import { catalogReleaseScheduler } from "./src/core/catalog/CatalogReleaseScheduler.ts";
+import { catalogEligibilityService } from "./src/core/catalog/CatalogEligibilityService.ts";
 import { CatalogReleaseStorageUnavailable, getPersistedReleases, runPersistedReleaseSync } from "./src/server/catalog/releaseRepository.ts";
 import { collaborativeTrainer } from "./src/core/recommendations/CollaborativeTrainer.ts";
 import { bannedContentRegistry } from "./src/core/catalog/BannedContentRegistry.ts";
@@ -1681,6 +1682,7 @@ function createApp() {
   return app;
 }
 
+catalogEligibilityService.setupScheduledVisibilityWatcher();
 const app = createApp();
 export default app;
 

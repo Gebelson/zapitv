@@ -575,6 +575,8 @@ export class CanonicalCatalogMaster {
         console.warn('[CanonicalCatalogMaster] Erro na atualização periódica:', err);
       });
     }, intervalMs);
+    // Let an idle Node process exit. Browsers keep their normal refresh interval.
+    this.refreshTimer.unref?.();
   }
 
   /**

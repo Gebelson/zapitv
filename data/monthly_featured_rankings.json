@@ -1,13 +1,13 @@
 {
-  "monthKey": "2026-11",
-  "monthLabel": "Novembro de 2026",
+  "monthKey": "2026-12",
+  "monthLabel": "Dezembro de 2026",
   "year": 2026,
-  "month": 11,
+  "month": 12,
   "isCurrentMonth": true,
-  "statusLabel": "Novembro de 2026 · Parcial",
-  "lastUpdatedAt": 1793740007953,
-  "nextScheduledUpdate": 1794214800000,
-  "nextScheduledUpdateFormatted": "Segunda-feira, 09/11/2026 às 06:00 (BRT)",
+  "statusLabel": "Dezembro de 2026 · Parcial",
+  "lastUpdatedAt": 1796175769852,
+  "nextScheduledUpdate": 1796634000000,
+  "nextScheduledUpdateFormatted": "Segunda-feira, 07/12/2026 às 06:00 (BRT)",
   "movies": [
     {
       "position": 1,
@@ -44,7 +44,7 @@
         "heroTags": [
           {
             "id": "rank-1",
-            "text": "#1 Em Destaque (Novembro de 2026)",
+            "text": "#1 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -53,11 +53,11 @@
       "calculatedScore": 99,
       "source": "imdb-moviemeter",
       "originalPosition": 2,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 2,
@@ -94,7 +94,7 @@
         "heroTags": [
           {
             "id": "rank-2",
-            "text": "#2 Em Destaque (Novembro de 2026)",
+            "text": "#2 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -103,11 +103,11 @@
       "calculatedScore": 98,
       "source": "imdb-moviemeter",
       "originalPosition": 3,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 3,
@@ -143,7 +143,7 @@
         "heroTags": [
           {
             "id": "rank-3",
-            "text": "#3 Em Destaque (Novembro de 2026)",
+            "text": "#3 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -152,11 +152,11 @@
       "calculatedScore": 96,
       "source": "imdb-moviemeter",
       "originalPosition": 5,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 4,
@@ -192,7 +192,7 @@
         "heroTags": [
           {
             "id": "rank-4",
-            "text": "#4 Em Destaque (Novembro de 2026)",
+            "text": "#4 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -201,11 +201,11 @@
       "calculatedScore": 95,
       "source": "imdb-moviemeter",
       "originalPosition": 6,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 5,
@@ -242,7 +242,7 @@
         "heroTags": [
           {
             "id": "rank-5",
-            "text": "#5 Em Destaque (Novembro de 2026)",
+            "text": "#5 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -251,11 +251,11 @@
       "calculatedScore": 92,
       "source": "imdb-moviemeter",
       "originalPosition": 9,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 6,
@@ -291,7 +291,7 @@
         "heroTags": [
           {
             "id": "rank-6",
-            "text": "#6 Em Destaque (Novembro de 2026)",
+            "text": "#6 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -300,11 +300,11 @@
       "calculatedScore": 91,
       "source": "imdb-moviemeter",
       "originalPosition": 10,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 7,
@@ -341,7 +341,7 @@
         "heroTags": [
           {
             "id": "rank-7",
-            "text": "#7 Em Destaque (Novembro de 2026)",
+            "text": "#7 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -350,11 +350,11 @@
       "calculatedScore": 90,
       "source": "imdb-moviemeter",
       "originalPosition": 11,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 8,
@@ -391,7 +391,7 @@
         "heroTags": [
           {
             "id": "rank-8",
-            "text": "#8 Em Destaque (Novembro de 2026)",
+            "text": "#8 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -400,11 +400,11 @@
       "calculatedScore": 89,
       "source": "imdb-moviemeter",
       "originalPosition": 12,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 9,
@@ -441,7 +441,7 @@
         "heroTags": [
           {
             "id": "rank-9",
-            "text": "#9 Em Destaque (Novembro de 2026)",
+            "text": "#9 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -450,11 +450,11 @@
       "calculatedScore": 87,
       "source": "imdb-moviemeter",
       "originalPosition": 14,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     },
     {
       "position": 10,
@@ -496,7 +496,7 @@
         "heroTags": [
           {
             "id": "rank-10",
-            "text": "#10 Em Destaque (Novembro de 2026)",
+            "text": "#10 Em Destaque (Dezembro de 2026)",
             "color": "#007df7",
             "style": "solid"
           }
@@ -505,11 +505,11 @@
       "calculatedScore": 86,
       "source": "imdb-moviemeter",
       "originalPosition": 15,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007952
+      "updatedAt": 1796175769850
     }
   ],
   "series": [
@@ -558,7 +558,7 @@
         "heroTags": [
           {
             "id": "rank-1",
-            "text": "#1 Em Destaque (Novembro de 2026)",
+            "text": "#1 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -567,11 +567,11 @@
       "calculatedScore": 98,
       "source": "imdb-tvmeter",
       "originalPosition": 3,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769850
     },
     {
       "position": 2,
@@ -625,7 +625,7 @@
         "heroTags": [
           {
             "id": "rank-2",
-            "text": "#2 Em Destaque (Novembro de 2026)",
+            "text": "#2 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -634,11 +634,11 @@
       "calculatedScore": 96,
       "source": "imdb-tvmeter",
       "originalPosition": 5,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 3,
@@ -692,7 +692,7 @@
         "heroTags": [
           {
             "id": "rank-3",
-            "text": "#3 Em Destaque (Novembro de 2026)",
+            "text": "#3 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -701,11 +701,11 @@
       "calculatedScore": 94,
       "source": "imdb-tvmeter",
       "originalPosition": 7,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 4,
@@ -752,7 +752,7 @@
         "heroTags": [
           {
             "id": "rank-4",
-            "text": "#4 Em Destaque (Novembro de 2026)",
+            "text": "#4 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -761,11 +761,11 @@
       "calculatedScore": 92,
       "source": "imdb-tvmeter",
       "originalPosition": 9,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 5,
@@ -812,7 +812,7 @@
         "heroTags": [
           {
             "id": "rank-5",
-            "text": "#5 Em Destaque (Novembro de 2026)",
+            "text": "#5 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -821,11 +821,11 @@
       "calculatedScore": 91,
       "source": "imdb-tvmeter",
       "originalPosition": 10,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 6,
@@ -873,7 +873,7 @@
         "heroTags": [
           {
             "id": "rank-6",
-            "text": "#6 Em Destaque (Novembro de 2026)",
+            "text": "#6 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -882,11 +882,11 @@
       "calculatedScore": 90,
       "source": "imdb-tvmeter",
       "originalPosition": 11,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 7,
@@ -933,7 +933,7 @@
         "heroTags": [
           {
             "id": "rank-7",
-            "text": "#7 Em Destaque (Novembro de 2026)",
+            "text": "#7 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -942,11 +942,11 @@
       "calculatedScore": 87,
       "source": "imdb-tvmeter",
       "originalPosition": 14,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 8,
@@ -994,7 +994,7 @@
         "heroTags": [
           {
             "id": "rank-8",
-            "text": "#8 Em Destaque (Novembro de 2026)",
+            "text": "#8 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -1003,11 +1003,11 @@
       "calculatedScore": 86,
       "source": "imdb-tvmeter",
       "originalPosition": 15,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 9,
@@ -1054,7 +1054,7 @@
         "heroTags": [
           {
             "id": "rank-9",
-            "text": "#9 Em Destaque (Novembro de 2026)",
+            "text": "#9 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -1063,11 +1063,11 @@
       "calculatedScore": 85,
       "source": "imdb-tvmeter",
       "originalPosition": 16,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 10,
@@ -1114,7 +1114,7 @@
         "heroTags": [
           {
             "id": "rank-10",
-            "text": "#10 Em Destaque (Novembro de 2026)",
+            "text": "#10 Em Destaque (Dezembro de 2026)",
             "color": "#c084fc",
             "style": "solid"
           }
@@ -1123,11 +1123,11 @@
       "calculatedScore": 83,
       "source": "imdb-tvmeter",
       "originalPosition": 18,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     }
   ],
   "animes": [
@@ -1181,7 +1181,7 @@
         "heroTags": [
           {
             "id": "rank-1",
-            "text": "#1 Em Destaque (Novembro de 2026)",
+            "text": "#1 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1190,11 +1190,11 @@
       "calculatedScore": 1082,
       "source": "anilist",
       "originalPosition": 1,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 2,
@@ -1247,7 +1247,7 @@
         "heroTags": [
           {
             "id": "rank-2",
-            "text": "#2 Em Destaque (Novembro de 2026)",
+            "text": "#2 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1256,11 +1256,11 @@
       "calculatedScore": 1056,
       "source": "anilist",
       "originalPosition": 2,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 3,
@@ -1313,7 +1313,7 @@
         "heroTags": [
           {
             "id": "rank-3",
-            "text": "#3 Em Destaque (Novembro de 2026)",
+            "text": "#3 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1322,11 +1322,11 @@
       "calculatedScore": 1049,
       "source": "anilist",
       "originalPosition": 3,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 4,
@@ -1378,7 +1378,7 @@
         "heroTags": [
           {
             "id": "rank-4",
-            "text": "#4 Em Destaque (Novembro de 2026)",
+            "text": "#4 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1387,11 +1387,11 @@
       "calculatedScore": 1032,
       "source": "anilist",
       "originalPosition": 4,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 5,
@@ -1443,7 +1443,7 @@
         "heroTags": [
           {
             "id": "rank-5",
-            "text": "#5 Em Destaque (Novembro de 2026)",
+            "text": "#5 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1452,11 +1452,11 @@
       "calculatedScore": 1024,
       "source": "anilist",
       "originalPosition": 5,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769851
     },
     {
       "position": 6,
@@ -1508,7 +1508,7 @@
         "heroTags": [
           {
             "id": "rank-6",
-            "text": "#6 Em Destaque (Novembro de 2026)",
+            "text": "#6 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1517,11 +1517,11 @@
       "calculatedScore": 1013,
       "source": "anilist",
       "originalPosition": 6,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769852
     },
     {
       "position": 7,
@@ -1574,7 +1574,7 @@
         "heroTags": [
           {
             "id": "rank-7",
-            "text": "#7 Em Destaque (Novembro de 2026)",
+            "text": "#7 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1583,11 +1583,11 @@
       "calculatedScore": 994,
       "source": "anilist",
       "originalPosition": 7,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769852
     },
     {
       "position": 8,
@@ -1640,7 +1640,7 @@
         "heroTags": [
           {
             "id": "rank-8",
-            "text": "#8 Em Destaque (Novembro de 2026)",
+            "text": "#8 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1649,11 +1649,11 @@
       "calculatedScore": 983,
       "source": "anilist",
       "originalPosition": 8,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769852
     },
     {
       "position": 9,
@@ -1706,7 +1706,7 @@
         "heroTags": [
           {
             "id": "rank-9",
-            "text": "#9 Em Destaque (Novembro de 2026)",
+            "text": "#9 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1715,11 +1715,11 @@
       "calculatedScore": 971,
       "source": "anilist",
       "originalPosition": 9,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769852
     },
     {
       "position": 10,
@@ -1771,7 +1771,7 @@
         "heroTags": [
           {
             "id": "rank-10",
-            "text": "#10 Em Destaque (Novembro de 2026)",
+            "text": "#10 Em Destaque (Dezembro de 2026)",
             "color": "#06b6d4",
             "style": "solid"
           }
@@ -1780,11 +1780,11 @@
       "calculatedScore": 956,
       "source": "anilist",
       "originalPosition": 10,
-      "monthKey": "2026-11",
-      "monthLabel": "Novembro de 2026",
+      "monthKey": "2026-12",
+      "monthLabel": "Dezembro de 2026",
       "isPartial": true,
       "validationStatus": "verified",
-      "updatedAt": 1793740007953
+      "updatedAt": 1796175769852
     }
   ],
   "totalCandidatesEvaluated": {
@@ -2058,7 +2058,7 @@
         "status": "REJECTED",
         "isIncluded": false,
         "canonicalId": "movie-a-odisseia-2026",
-        "rejectionReason": "Indisponível temporariamente no catálogo. Retorno programado para 20/11/2026 às 00:00 (Horário de Brasília).",
+        "rejectionReason": "Sem fontes válidas ou reproduzíveis disponíveis na ZapiTV",
         "score": 88
       }
     ],

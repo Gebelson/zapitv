@@ -3263,6 +3263,10 @@ var init_stremioClient = __esm({
         }
         const key = `${url}:${timeoutMs}`;
         let entry = _StremioClient.pendingEntries.get(key);
+        if (entry?.controller.signal.aborted) {
+          _StremioClient.pendingEntries.delete(key);
+          entry = void 0;
+        }
         if (entry) {
           entry.consumers.add(signal || null);
           if (!signal) {
@@ -3271,7 +3275,7 @@ var init_stremioClient = __esm({
           return new Promise((resolve, reject) => {
             const onAbort = () => {
               entry?.consumers.delete(signal);
-              if (entry && entry.consumers.size > 0 && Array.from(entry.consumers).every((s) => s !== null && s.aborted)) {
+              if (entry && (entry.consumers.size === 0 || Array.from(entry.consumers).every((s) => s !== null && s.aborted))) {
                 entry.controller.abort("USER_ABORT");
               }
               reject(new StremioRequestError({
@@ -3343,7 +3347,7 @@ var init_stremioClient = __esm({
         return new Promise((resolve, reject) => {
           const onAbort = () => {
             entry?.consumers.delete(signal);
-            if (entry && entry.consumers.size > 0 && Array.from(entry.consumers).every((s) => s !== null && s.aborted)) {
+            if (entry && (entry.consumers.size === 0 || Array.from(entry.consumers).every((s) => s !== null && s.aborted))) {
               entry.controller.abort("USER_ABORT");
             }
             reject(new StremioRequestError({
@@ -3369,7 +3373,7 @@ var init_stremioClient = __esm({
       async fetchWithFallback(endpoint, rawOptions) {
         const options = normalizeOptions(rawOptions);
         const totalTimeoutMs = options.totalTimeoutMs && options.totalTimeoutMs > 0 ? options.totalTimeoutMs : 8e3;
-        const directTimeoutMs = options.directTimeoutMs && options.directTimeoutMs > 0 ? Math.min(options.directTimeoutMs, totalTimeoutMs) : Math.min(2600, Math.max(1200, Math.floor(totalTimeoutMs * 0.45)));
+        const directTimeoutMs = options.directTimeoutMs && options.directTimeoutMs > 0 ? Math.min(options.directTimeoutMs, totalTimeoutMs) : Math.min(totalTimeoutMs, 2600, Math.max(1200, Math.floor(totalTimeoutMs * 0.45)));
         const preferProxy = Boolean(options.preferProxy);
         const userSignal = options.signal;
         if (userSignal?.aborted) {
@@ -3425,7 +3429,10 @@ var init_stremioClient = __esm({
           }
         }
         const elapsed = Date.now() - startTime;
-        const remainingProxyBudget = Math.max(800, totalTimeoutMs - elapsed);
+        const remainingProxyBudget = totalTimeoutMs - elapsed;
+        if (remainingProxyBudget <= 0) {
+          throw new StremioRequestError({ message: "Or\xE7amento total da consulta esgotado.", kind: "TIMEOUT", endpoint, url: directUrl });
+        }
         if (userSignal?.aborted) {
           throw new StremioRequestError({
             message: "Requisi\xE7\xE3o cancelada pelo usu\xE1rio.",
@@ -13266,6 +13273,13 @@ var init_providerRegistry = __esm({
         const imdbStr = id.imdbId ? String(id.imdbId) : rawTargetId.startsWith("tt") ? rawTargetId : "";
         const cleanTitle = (id.title || "").trim().toLowerCase();
         const cacheKey = JSON.stringify(["v8_canonical_identity", type, rawTargetId, tmdbStr, imdbStr, cleanTitle, id.year, episode?.season, episode?.episode]);
+        if (options?.signal?.aborted) return Promise.resolve([]);
+        if (this.inFlightControllers.get(cacheKey)?.signal.aborted) {
+          this.pending.delete(cacheKey);
+          this.inFlightControllers.delete(cacheKey);
+          this.inFlightConsumers.delete(cacheKey);
+        }
+        let onConsumerAbort;
         const releaseListener = () => {
           const callback = options?.onProgressiveStreams;
           if (callback) {
@@ -13280,11 +13294,14 @@ var init_providerRegistry = __esm({
             if (pListeners?.size === 0) this.providerResultListeners.delete(cacheKey);
           }
           const consumers2 = this.inFlightConsumers.get(cacheKey);
-          if (consumers2 && options?.signal) {
+          if (consumers2 && options?.signal && !options.signal.aborted) {
             consumers2.delete(options.signal);
             if (consumers2.size === 0) this.inFlightConsumers.delete(cacheKey);
           }
           options?.signal?.removeEventListener("abort", releaseListener);
+          if (onConsumerAbort && !options?.signal?.aborted) {
+            options?.signal?.removeEventListener("abort", onConsumerAbort);
+          }
         };
         if (options?.onProgressiveStreams) {
           if (!this.progressiveListeners.has(cacheKey)) {
@@ -13359,7 +13376,7 @@ var init_providerRegistry = __esm({
         }
         if (options?.signal) {
           const sig = options.signal;
-          const onConsumerAbort = () => {
+          onConsumerAbort = () => {
             if (this.isCancelled(cacheKey)) {
               opController?.abort();
             }
@@ -13718,6 +13735,7 @@ var init_providerRegistry = __esm({
             let rawResponse = null;
             const failureRecord = this.providerFailures.get(addon.id);
             if (failureRecord && failureRecord.cooldownUntil && Date.now() < failureRecord.cooldownUntil) {
+              providerOutcomes.set(addon.id, "SKIPPED");
               const detail = {
                 providerId: addon.id,
                 providerName: addon.name,
@@ -13772,17 +13790,24 @@ var init_providerRegistry = __esm({
               const secondaryCandidates = (primaryQueryId === stremioId ? altIds : [stremioId, ...altIds.filter((a) => a !== `tmdb:${tmdbNum}` && a !== tmdbNum)]).slice(0, 2);
               if ((!res || !res.streams || !hasMatchingStreams(res.streams)) && secondaryCandidates.length > 0 && !activeSignal?.aborted && !this.isCancelled(effectiveCacheKey)) {
                 for (const altBase of secondaryCandidates) {
+                  const remainingBudget = addonTimeout - (Date.now() - startProviderTime);
+                  if (remainingBudget <= 0) {
+                    providerError = "TIMEOUT: Or\xE7amento total do provedor esgotado";
+                    break;
+                  }
                   const altId = type === "series" || type === "anime" ? stremioEpisodeId(altBase, episode) : altBase;
                   try {
                     const altRes = await client.getStreams(stremioType, altId, {
                       signal: activeSignal,
-                      totalTimeoutMs: 2500,
+                      totalTimeoutMs: Math.min(2500, remainingBudget),
                       preferProxy: addon.id.includes("froststream") || addon.id.includes("fenixflix"),
                       allowDirectFallback: true
                     }).catch(() => null);
                     if (altRes && Array.isArray(altRes.streams) && hasMatchingStreams(altRes.streams)) {
                       res = altRes;
                       rawResponse = altRes;
+                      providerError = void 0;
+                      httpStatusCode = void 0;
                       break;
                     }
                   } catch {
@@ -14108,7 +14133,7 @@ var init_providerRegistry = __esm({
             const isCancelledOp = this.isCancelled(effectiveCacheKey) || Boolean(activeSignal?.aborted);
             if (!isCancelledOp) {
               const hadTechnicalFailures = Array.from(providerOutcomes.values()).some(
-                (o) => o === "TIMEOUT" || o === "NETWORK_FAILURE" || o === "HTTP_FAILURE"
+                (o) => o === "TIMEOUT" || o === "NETWORK_FAILURE" || o === "HTTP_FAILURE" || o === "INVALID_RESPONSE" || o === "SKIPPED" || o === "CANCELLED"
               );
               this.negativeCache.set(effectiveCacheKey, {
                 timestamp: Date.now(),
@@ -14686,11 +14711,9 @@ var init_CatalogEligibilityService = __esm({
         this.records = /* @__PURE__ */ new Map();
         this.listeners = /* @__PURE__ */ new Set();
         this.isEvaluating = /* @__PURE__ */ new Set();
-        this.autoUnlocked = false;
-        this.autoUnlockTimer = null;
+        this.watchingScheduledVisibility = false;
         this.loadFromStorage();
         this.seedVerifiedOpenItems();
-        this.setupScheduledVisibilityWatcher();
       }
       static getInstance() {
         if (!_CatalogEligibilityService.instance) {
@@ -14842,15 +14865,11 @@ var init_CatalogEligibilityService = __esm({
                     purged = true;
                     continue;
                   }
-                  if (rec.playbackStatus === "UNAVAILABLE_CONFIRMED" || rec.isPubliclyPlayable === false) {
-                    if (!rec.year || Number(rec.year) <= (/* @__PURE__ */ new Date()).getFullYear()) {
-                      rec.playbackStatus = "AVAILABLE";
-                      rec.isPubliclyPlayable = true;
-                      purged = true;
-                    }
-                  }
-                  if (rec.expiresAt && rec.expiresAt < now) {
+                  if (rec.expiresAt && rec.expiresAt < now || rec.playbackStatus === "AVAILABLE" && rec.validSourceCount === 0) {
                     rec.playbackStatus = "EXPIRED";
+                    rec.isPubliclyPlayable = false;
+                  } else if (rec.playbackStatus !== "AVAILABLE") {
+                    rec.isPubliclyPlayable = false;
                   }
                   this.records.set(rec.canonicalId, rec);
                 }
@@ -15111,16 +15130,31 @@ var init_CatalogEligibilityService = __esm({
             hasPtBrAudio = item.verifiedStreams.some((s) => s.isPtBr);
             hasOriginalAudio = true;
           } else {
+            const attempts = /* @__PURE__ */ new Map();
+            const controller = new AbortController();
+            let deadline;
             try {
               const streams = await Promise.race([
                 providerRegistry.resolveStreams(
                   mediaType,
-                  { id: item.id, imdbId: item.imdbId, tmdbId: item.tmdbId, title: item.title },
-                  isSeries || isAnime ? { season: 1, episode: 1 } : void 0
+                  { id: item.id, imdbId: item.imdbId, tmdbId: item.tmdbId, title: item.title, originalTitle: item.originalTitle, year: item.year },
+                  isSeries || isAnime ? { season: 1, episode: 1 } : void 0,
+                  { signal: controller.signal, onProviderResult: (detail) => attempts.set(detail.providerId, detail) }
                 ),
-                new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT_PROVIDERS")), 8e3))
+                new Promise((_, reject) => {
+                  deadline = setTimeout(() => {
+                    reject(new Error("TIMEOUT_PROVIDERS"));
+                    controller.abort();
+                  }, 8e3);
+                })
               ]);
               candidateSourceCount = streams.length;
+              for (const detail of attempts.values()) {
+                providersChecked.push(detail.providerName);
+                if (detail.isTimeout || detail.outcome !== "SUCCESS_EMPTY" && detail.outcome !== "SUCCESS_WITH_STREAMS") {
+                  providersFailed.push(detail.providerName);
+                }
+              }
               const validStreams = [];
               for (const s of streams) {
                 if (theatricalFilterService.isCamRecording(`${s.name} ${s.title}`) || CamBlockerEngine.evaluateStream(s, item).isCam) {
@@ -15160,6 +15194,9 @@ var init_CatalogEligibilityService = __esm({
                     hasPtBrAudio
                   });
                 }
+              } else if (providersFailed.length || !attempts.size && !streams.length) {
+                playbackStatus = "TEMPORARY_ERROR";
+                rejectionReasons.push("Consulta de fontes inconclusiva");
               } else {
                 playbackStatus = "UNAVAILABLE_CONFIRMED";
                 rejectionReasons.push("Nenhuma fonte v\xE1lida ou autorizada encontrada nos provedores");
@@ -15167,9 +15204,11 @@ var init_CatalogEligibilityService = __esm({
             } catch (err) {
               playbackStatus = "TEMPORARY_ERROR";
               rejectionReasons.push(`Erro tempor\xE1rio de consulta: ${err.message || "Timeout"}`);
+            } finally {
+              clearTimeout(deadline);
             }
           }
-          const isPubliclyPlayable = releaseStatus === "RELEASED" || itemYear <= currentYear;
+          const isPubliclyPlayable = playbackStatus === "AVAILABLE" && validSourceCount > 0;
           const record = {
             canonicalId: key,
             title: item.title,
@@ -15209,6 +15248,8 @@ var init_CatalogEligibilityService = __esm({
             });
           } else if (playbackStatus === "UNAVAILABLE_CONFIRMED") {
             mediaAvailabilityIndex.markUnavailableConfirmed(key, mediaType, providersChecked, item.title);
+          } else if (playbackStatus === "TEMPORARY_ERROR") {
+            mediaAvailabilityIndex.markTemporaryError(key, mediaType, rejectionReasons.join("; "), providersChecked);
           }
           this.notify();
           return record;
@@ -15355,47 +15396,32 @@ var init_CatalogEligibilityService = __esm({
           animesApproved
         };
       }
-      invalidateScheduledItemCaches(item) {
-        const keysToPurge = [
-          "movie-a-odisseia-2026",
-          "tt33764258",
-          "tmdb-1368337",
-          "movie-resident-evil-2026",
-          "tt13000574",
-          "tmdb-1423191",
-          "1423191"
-        ];
+      invalidateScheduledItemCaches(item, before = Infinity) {
+        const keysToPurge = TEMPORARILY_LOCKED_RELEASES.flatMap((release) => release.aliases);
         if (item?.id) keysToPurge.push(item.id.toLowerCase());
         if (item?.imdbId) keysToPurge.push(item.imdbId.toLowerCase());
         if (item?.tmdbId) keysToPurge.push(`tmdb-${item.tmdbId}`);
         for (const k of keysToPurge) {
-          this.records.delete(k);
+          const record = this.records.get(k);
+          if (record && (record.checkedAt || 0) < before) this.records.delete(k);
         }
         this.saveToStorage();
-        theatricalFilterService.clearCacheForKeys(keysToPurge);
+        theatricalFilterService.clearCacheForKeys(keysToPurge, before);
         this.notifyListeners();
       }
       setupScheduledVisibilityWatcher() {
+        if (this.watchingScheduledVisibility) return;
+        this.watchingScheduledVisibility = true;
         const targetEpoch = Date.parse("2026-11-20T00:00:00-03:00");
         const checkAndTrigger = () => {
-          const now = trustedTimeService.getNow();
-          if (now >= targetEpoch) {
-            if (!this.autoUnlocked) {
-              this.autoUnlocked = true;
-              this.invalidateScheduledItemCaches();
-            }
-          } else {
-            this.autoUnlocked = false;
+          const remaining = targetEpoch - trustedTimeService.getNow();
+          if (remaining <= 0) {
+            this.invalidateScheduledItemCaches(void 0, targetEpoch);
+          } else if (typeof window !== "undefined") {
+            window.setTimeout(checkAndTrigger, Math.min(remaining, 3e4));
           }
         };
         checkAndTrigger();
-        if (typeof window !== "undefined") {
-          const diff = targetEpoch - trustedTimeService.getNow();
-          if (diff > 0 && diff < 2147483600) {
-            this.autoUnlockTimer = setTimeout(checkAndTrigger, diff);
-          }
-          setInterval(checkAndTrigger, 30 * 1e3);
-        }
       }
       notifyListeners() {
         for (const l of this.listeners) {
@@ -15461,16 +15487,10 @@ var init_theatricalFilterService = __esm({
         } catch {
         }
       }
-      clearCacheForKeys(keys) {
+      clearCacheForKeys(keys, before = Infinity) {
         for (const key of keys) {
-          this.cache.delete(key);
-          this.cache.delete(`tmdb-${key}`);
-          this.cache.delete("movie-a-odisseia-2026");
-          this.cache.delete("tt33764258");
-          this.cache.delete("1368337");
-          this.cache.delete("movie-resident-evil-2026");
-          this.cache.delete("tt13000574");
-          this.cache.delete("1423191");
+          const evaluation = this.cache.get(key);
+          if (evaluation && (evaluation.evaluatedAt || 0) < before) this.cache.delete(key);
         }
         this.saveToStorage();
       }
@@ -18152,6 +18172,7 @@ var init_CanonicalCatalogMaster = __esm({
             console.warn("[CanonicalCatalogMaster] Erro na atualiza\xE7\xE3o peri\xF3dica:", err);
           });
         }, intervalMs);
+        this.refreshTimer.unref?.();
       }
       /**
        * Limpa o timer para evitar vazamentos em ambientes de teste
@@ -25584,6 +25605,7 @@ var weeklyFeaturedScheduler = WeeklyFeaturedScheduler.getInstance();
 
 // server.ts
 init_CatalogReleaseScheduler();
+init_CatalogEligibilityService();
 
 // src/server/catalog/releaseRepository.ts
 init_types();
@@ -30662,6 +30684,7 @@ function createPinnedPublicLookup(address, family) {
 async function publicHttpGet(raw, options = {}) {
   let current = raw;
   for (let redirects = 0; redirects <= 3; redirects++) {
+    options.onAttempt?.();
     const { url, address, family } = await resolvePublicTarget(current);
     const response2 = await new Promise((resolve, reject) => {
       const request = (url.protocol === "https:" ? https : http).request(url, {
@@ -31253,19 +31276,79 @@ function isAddonMetadataUrl(raw) {
     return false;
   }
 }
+var diagnostics = [];
+var droppedDiagnostics = 0;
+function getMetadataProxyDiagnostics() {
+  return { events: diagnostics.map((event) => ({ ...event })), dropped: droppedDiagnostics, scope: "current-server-instance", maxEvents: 200 };
+}
+function metadataProxyDiagnosticsHandler(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  if (req.user?.role !== "admin") return res.status(403).json({ code: "FORBIDDEN" });
+  return res.json(getMetadataProxyDiagnostics());
+}
+function diagnosticTarget(raw) {
+  try {
+    const url = new URL(raw);
+    const addon = authorizedAddonsRegistry.getAllAddons().filter((a) => {
+      try {
+        const base = new URL(a.baseUrl);
+        return base.origin === url.origin && (url.pathname === base.pathname || url.pathname.startsWith(base.pathname.replace(/\/$/, "") + "/"));
+      } catch {
+        return false;
+      }
+    }).sort((a, b) => b.baseUrl.length - a.baseUrl.length)[0];
+    const resource = /\/(catalog|meta|stream|subtitles)\//.exec(url.pathname)?.[1] || (/\/manifest\.json$/.test(url.pathname) ? "manifest" : "unknown");
+    return { providerId: addon?.id && /^[a-z0-9_-]{1,80}$/i.test(addon.id) ? addon.id : "unknown", resource };
+  } catch {
+    return { providerId: "unknown", resource: "unknown" };
+  }
+}
+function appendDiagnostic(event) {
+  if (diagnostics.length >= 200) {
+    diagnostics.shift();
+    droppedDiagnostics++;
+  }
+  diagnostics.push({ ...event });
+}
+function classifyProxyError(error, timedOut = false, cancelled = false) {
+  const code = error?.code || error?.cause?.code;
+  return timedOut || ["ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(code) ? "TIMEOUT" : cancelled ? "CANCELLED" : ["ENOTFOUND", "EAI_AGAIN"].includes(code) ? "DNS_FAILURE" : code === "ECONNREFUSED" ? "CONNECTION_REFUSED" : error instanceof SyntaxError ? "INVALID_JSON" : /Destino não permitido|URL inválida/.test(error?.message || "") ? "DESTINATION_BLOCKED" : /limite|size limit/.test(error?.message || "") ? "RESPONSE_TOO_LARGE" : "NETWORK_FAILURE";
+}
+function recordMetadataProxyPreflightFailure(raw, error, durationMs) {
+  appendDiagnostic({
+    ...diagnosticTarget(raw),
+    upstreamStatus: null,
+    contentTypeClass: "MISSING",
+    redirected: false,
+    reason: classifyProxyError(error),
+    durationMs,
+    attempts: 1,
+    status: 502
+  });
+}
 function createMetadataProxy(get = publicHttpGet) {
   return async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const url = typeof req.query.url === "string" ? req.query.url : "";
+    const started = Date.now();
+    const event = { ...diagnosticTarget(url), upstreamStatus: null, contentTypeClass: "MISSING", redirected: false, reason: "REQUEST_NOT_ALLOWED", durationMs: 0, attempts: 0, status: 410 };
+    const record = () => {
+      event.durationMs = Date.now() - started;
+      event.status = res.destroyed ? null : res.statusCode;
+      appendDiagnostic(event);
+    };
     if (!isAddonMetadataUrl(url) || req.headers.range) {
-      return res.status(410).json({
-        code: "MEDIA_PROXY_DISABLED",
-        error: "O proxy de m\xEDdia foi desativado. Esta fonte precisa permitir reprodu\xE7\xE3o direta."
-      });
+      res.status(410).json({ code: "MEDIA_PROXY_DISABLED", error: "O proxy de m\xEDdia foi desativado. Esta fonte precisa permitir reprodu\xE7\xE3o direta." });
+      record();
+      return;
     }
     const controller = new AbortController();
     const timeoutMs = 8e3;
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     const close = () => {
       if (!res.writableEnded) controller.abort();
     };
@@ -31275,37 +31358,51 @@ function createMetadataProxy(get = publicHttpGet) {
       upstream = await get(url, {
         headers: { Accept: "application/json", "Accept-Encoding": "identity" },
         signal: controller.signal,
-        timeoutMs
+        timeoutMs,
+        onAttempt: () => {
+          event.attempts++;
+        }
       });
-      if (!isAddonMetadataUrl(upstream.url) || !/\bapplication\/(?:[\w.+-]+\+)?json\b/i.test(upstream.headers.get("content-type") || "")) {
+      event.attempts = Math.max(1, event.attempts);
+      event.upstreamStatus = upstream.status;
+      event.redirected = upstream.url !== new URL(url).href;
+      const contentType = upstream.headers.get("content-type") || "";
+      const jsonType = /^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(contentType.trim());
+      event.contentTypeClass = jsonType ? "JSON" : /^text\/html\b/i.test(contentType) ? "HTML" : /^(video|audio)\//i.test(contentType) ? "MEDIA" : contentType ? "OTHER" : "MISSING";
+      if (!isAddonMetadataUrl(upstream.url)) {
+        event.reason = "REDIRECT_ENDPOINT_BLOCKED";
+        return res.status(415).json({ code: "METADATA_ONLY", error: "Somente metadados JSON s\xE3o permitidos." });
+      }
+      if (!upstream.ok) {
+        event.reason = "UPSTREAM_HTTP";
+        const status = [429, 404, 401, 403].includes(upstream.status) ? upstream.status : 502;
+        return res.status(status).json({ code: upstream.status === 429 ? "RATE_LIMITED" : [401, 403].includes(upstream.status) ? "AUTH_REQUIRED" : "UPSTREAM_ERROR", status: upstream.status, error: "Metadados temporariamente indispon\xEDveis." });
+      }
+      if (!jsonType) {
+        event.reason = "CONTENT_TYPE_BLOCKED";
         return res.status(415).json({ code: "METADATA_ONLY", error: "Somente metadados JSON s\xE3o permitidos." });
       }
       if (Number(upstream.headers.get("content-length") || 0) > MAX_METADATA_BYTES) {
+        event.reason = "RESPONSE_TOO_LARGE";
         return res.status(413).json({ error: "Metadados excedem o limite." });
       }
-      if (!upstream.ok) {
-        const status = upstream.status === 429 ? 429 : upstream.status === 404 ? 404 : upstream.status === 401 ? 401 : upstream.status === 403 ? 403 : 502;
-        return res.status(status).json({
-          code: upstream.status === 429 ? "RATE_LIMITED" : upstream.status === 401 || upstream.status === 403 ? "AUTH_REQUIRED" : "UPSTREAM_ERROR",
-          status: upstream.status,
-          error: "Metadados temporariamente indispon\xEDveis."
-        });
-      }
-      const text2 = await upstream.text(MAX_METADATA_BYTES);
-      const data = JSON.parse(text2);
+      const data = JSON.parse(await upstream.text(MAX_METADATA_BYTES));
       if (!data || typeof data !== "object") {
+        event.reason = "INVALID_JSON";
         return res.status(502).json({ error: "Metadados inv\xE1lidos." });
       }
+      event.reason = "SUCCESS";
       res.setHeader("Access-Control-Allow-Origin", "*");
       return res.json(data);
-    } catch {
-      if (!res.headersSent && !res.destroyed) {
-        return res.status(502).json({ error: "Falha ao consultar metadados." });
-      }
+    } catch (error) {
+      event.attempts = Math.max(1, event.attempts);
+      event.reason = classifyProxyError(error, timedOut, controller.signal.aborted);
+      if (!res.headersSent && !res.destroyed) return res.status(502).json({ error: "Falha ao consultar metadados." });
     } finally {
       clearTimeout(timer);
       res.off("close", close);
       upstream?.body?.destroy?.();
+      record();
     }
   };
 }
@@ -82594,6 +82691,7 @@ ${s.name?.split("\n")[1] || "1080p"}`,
   });
   const metadataProxy = createMetadataProxy();
   app2.get("/api/proxy", async (req, res) => {
+    const proxyStarted = Date.now();
     const targetUrl = req.query.url;
     if (typeof targetUrl !== "string" || !targetUrl || targetUrl.length > 4096) {
       return res.status(400).json({ error: "Par\xE2metro 'url' \xE9 obrigat\xF3rio" });
@@ -82605,7 +82703,8 @@ ${s.name?.split("\n")[1] || "1080p"}`,
       }
       try {
         await resolvePublicTarget(targetUrl);
-      } catch {
+      } catch (error) {
+        recordMetadataProxyPreflightFailure(targetUrl, error, Date.now() - proxyStarted);
         return res.status(502).json({ error: "Destino n\xE3o permitido" });
       }
       const policy = await getAuthPolicy();
@@ -82696,6 +82795,7 @@ ${s.name?.split("\n")[1] || "1080p"}`,
     authorizedAddonsRegistry.resetCircuitBreakers();
     return res.json({ success: true, message: "Circuit breakers reiniciados com sucesso", resetAt: (/* @__PURE__ */ new Date()).toISOString() });
   });
+  app2.get("/api/admin/providers/proxy-diagnostics", requireAdmin, metadataProxyDiagnosticsHandler);
   app2.get("/api/admin/providers/health", requireAdmin, (_req, res) => {
     const all = authorizedAddonsRegistry.getAllAddons();
     const summary = {
@@ -83405,6 +83505,7 @@ ${s.name?.split("\n")[1] || "1080p"}`,
   });
   return app2;
 }
+catalogEligibilityService.setupScheduledVisibilityWatcher();
 var app = createApp();
 var server_default = app;
 if (!process.env.VERCEL) {

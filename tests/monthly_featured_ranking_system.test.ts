@@ -135,12 +135,19 @@ console.log('  -> Posições de 1 a 10 verificadas com sucesso nas três seçõe
 // -----------------------------------------------------------------------------
 console.log('\n11. Verificando exclusão de títulos não-lançados e bloqueio de A Odisseia (2026)...');
 const odysseyInMovies = monthlySnap.movies.find(m => m.title.toLowerCase().includes('odisseia'));
-assert.strictEqual(odysseyInMovies, undefined, 'A Odisseia (2026) não pode constar no Top 10 antes de 20/11/2026');
+assert.strictEqual(odysseyInMovies, undefined, 'A Odisseia (2026) não pode constar no Top 10 sem liberação e fonte válida');
 
 // Verifica presença na auditoria de exclusão explícita
 const odysseyAudit = monthlySnap.auditTrail.rejectedMovies.find(r => r.title.toLowerCase().includes('odisseia'));
 assert.ok(odysseyAudit, 'A Odisseia (2026) deve estar registrada na trilha de auditoria como excluída');
-assert.ok(odysseyAudit.rejectionReason?.includes('20/11/2026'), 'Motivo de exclusão de A Odisseia deve mencionar a data de retorno 20/11/2026');
+if (Date.now() < Date.parse('2026-11-20T00:00:00-03:00')) {
+  assert.ok(odysseyAudit.rejectionReason?.includes('20/11/2026'), 'Motivo de exclusão de A Odisseia deve mencionar a data de retorno 20/11/2026');
+} else {
+  assert.ok(
+    Boolean(odysseyAudit.rejectionReason && odysseyAudit.rejectionReason.trim().length > 0),
+    'A Odisseia (2026) deve manter motivo explícito de exclusão na auditoria após 20/11/2026'
+  );
+}
 console.log('  -> Filtro de conteúdo futuro e bloqueio temporário de A Odisseia confirmados.');
 
 // -----------------------------------------------------------------------------

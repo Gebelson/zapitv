@@ -6,7 +6,10 @@ import App from './App';
 import { FeatureErrorBoundary } from './src/components/common/FeatureErrorBoundary';
 import { initializeDatabase, db as localDb } from './db';
 import { storageService } from './src/core/storage/storageService';
+import { catalogEligibilityService } from './src/core/catalog/CatalogEligibilityService';
 import './index.css';
+
+catalogEligibilityService.setupScheduledVisibilityWatcher();
 
 let bootstrapPromise: Promise<any> | null = null;
 const ENRICHED_MOVIES_SYNC_KEY = 'zapitv_enriched_sync_v6';

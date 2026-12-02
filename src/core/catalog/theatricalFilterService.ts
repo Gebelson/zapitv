@@ -66,16 +66,10 @@ class TheatricalFilterService {
   }
 
 
-  public clearCacheForKeys(keys: string[]): void {
+  public clearCacheForKeys(keys: string[], before = Infinity): void {
     for (const key of keys) {
-      this.cache.delete(key);
-      this.cache.delete(`tmdb-${key}`);
-      this.cache.delete('movie-a-odisseia-2026');
-      this.cache.delete('tt33764258');
-      this.cache.delete('1368337');
-      this.cache.delete('movie-resident-evil-2026');
-      this.cache.delete('tt13000574');
-      this.cache.delete('1423191');
+      const evaluation = this.cache.get(key);
+      if (evaluation && (evaluation.evaluatedAt || 0) < before) this.cache.delete(key);
     }
     this.saveToStorage();
   }
