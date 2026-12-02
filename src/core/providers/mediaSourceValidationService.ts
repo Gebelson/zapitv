@@ -64,9 +64,10 @@ export interface SourceValidationContext {
   hasExternalPtSub?: boolean;
 }
 
-const STORAGE_VALIDATED_SOURCES_KEY = 'zapitv_validated_sources_v5_canonical';
+const STORAGE_VALIDATED_SOURCES_KEY = 'zapitv_validated_sources_v6_smart_engine';
 const VALIDATION_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h para fontes válidas
-const REJECTED_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h para fontes rejeitadas
+const REJECTED_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h para fontes rejeitadas definitivas
+const TRANSIENT_CACHE_TTL_MS = 3 * 60 * 1000; // 3m para falhas transitórias / inconclusivas (timeout/CORS)
 
 export class MediaSourceValidationService {
   private static instance: MediaSourceValidationService;
@@ -106,7 +107,9 @@ export class MediaSourceValidationService {
           const now = Date.now();
           for (const item of parsed) {
             if (item && item.sourceId && item.lastChecked) {
-              const ttl = item.availability === 'rejected' ? REJECTED_CACHE_TTL_MS : VALIDATION_CACHE_TTL_MS;
+              const ttl = item.availability === 'rejected'
+                ? REJECTED_CACHE_TTL_MS
+                : (item.availability === 'ready' ? VALIDATION_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS);
               if (now - item.lastChecked < ttl) {
                 // Invalida do cache qualquer fonte que não atenda à política corrigida de identidade
                 if (item.canonicalIdentity && item.originalStream) {
@@ -226,10 +229,16 @@ export class MediaSourceValidationService {
   ): Promise<ValidatedSource> {
     const sourceKey = this.getSourceKey(context.mediaId, stream, context.season, context.episode);
 
-    // Retorna cache existente se ainda for válido
+    // Retorna cache existente se ainda for válido respeitando TTL por categoria (ready=24h, rejected=6h, transient=3m)
     const cached = this.cache.get(sourceKey);
-    if (cached && Date.now() - cached.lastChecked < VALIDATION_CACHE_TTL_MS) {
-      return cached;
+    if (cached) {
+      const effectiveTtl = cached.availability === 'rejected'
+        ? REJECTED_CACHE_TTL_MS
+        : (cached.availability === 'ready' ? VALIDATION_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS);
+      if (Date.now() - cached.lastChecked < effectiveTtl) {
+        return cached;
+      }
+      this.cache.delete(sourceKey);
     }
 
     // Reutiliza promessa em andamento para evitar verificações duplicadas simultâneas
@@ -419,12 +428,14 @@ export class MediaSourceValidationService {
       resolutionsByAudio['original'] = [...resolutions];
     }
 
-    // 6. Teste de Acessibilidade da URL (Head probe com timeout de 4s)
-    let isAccessible = true;
+    // 6. Teste de Acessibilidade da URL (Sonda Range limitada a 4KB com timeout de 4s)
+    // Regra Smart Stream Engine:
+    // - HTTP 200 HTML é SEMPRE rejeitado (inclusive para URLs .m3u8!)
+    // - Timeout / CORS / erro transitório NUNCA é marcado como ready_for_playback por 24h!
+    let probeOutcome: 'ready' | 'rejected' | 'pending' = 'ready';
     let probeReason = 'Stream acessível';
     let detectedAudioOk = true;
 
-    // Se for URL HTTP externa, faz uma verificação leve de cabeçalhos
     // ATENÇÃO: NÃO faz probe via proxy para endereços locais de engine (127.0.0.1:11470 ou localhost:11470)
     // nem para torrents/infoHash, evitando requisições com 502 Bad Gateway que congestionam a rede.
     const isTorrentEngineUrl = rawUrl.includes('127.0.0.1:11470') ||
@@ -433,8 +444,10 @@ export class MediaSourceValidationService {
       Boolean((stream as any).isTorrent);
 
     if (isTorrentEngineUrl) {
-      isAccessible = true;
-      probeReason = 'Stream via Stremio Streaming Server / Torrent';
+      probeOutcome = stream.behaviorHints?.notWebReady === false ? 'ready' : 'rejected';
+      probeReason = probeOutcome === 'ready'
+        ? 'Stream via Stremio Streaming Server / Torrent'
+        : 'Fonte torrent requer motor P2P/Stremio local não disponível';
     } else if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
       try {
         const probeUrl = rawUrl;
@@ -444,32 +457,54 @@ export class MediaSourceValidationService {
 
         const resp = await fetch(probeUrl, {
           method: 'GET',
-          headers: { Range: 'bytes=0-1024' },
+          headers: { Range: 'bytes=0-2048' },
           signal: controller.signal
         });
         clearTimeout(timeoutId);
 
-        const contentType = resp.headers.get('content-type') || '';
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
 
-        // Se retornar HTML de erro (Cloudflare, 404, ParkLogic), rejeita imediatamente
-        if (contentType.includes('text/html') && !rawUrl.includes('.m3u8')) {
-          isAccessible = false;
+        // Se retornar HTML de erro (Cloudflare, 404, ParkLogic), rejeita SEMPRE (mesmo em .m3u8)
+        if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+          probeOutcome = 'rejected';
           probeReason = 'Servidor retornou página HTML de erro ou domínio estacionado';
+        } else if (resp.status === 429 || resp.status >= 500) {
+          probeOutcome = 'pending';
+          probeReason = `Falha transitória do servidor de origem (HTTP ${resp.status})`;
         } else if (resp.status >= 400 && resp.status !== 416) {
-          isAccessible = false;
+          probeOutcome = 'rejected';
           probeReason = `Servidor respondeu com código de erro HTTP ${resp.status}`;
+        } else if (streamType === 'hls' && resp.body) {
+          // Lê apenas primeiros bytes do manifesto para validar #EXTM3U sem baixar o vídeo
+          const reader = resp.body.getReader();
+          const chunk = await reader.read().catch(() => ({ value: undefined, done: true }));
+          await reader.cancel().catch(() => {});
+          if (chunk.value && chunk.value.byteLength > 0) {
+            const snippet = new TextDecoder().decode(chunk.value.slice(0, 2048)).trim();
+            const lower = snippet.toLowerCase();
+            if (lower.startsWith('<!doctype html') || lower.startsWith('<html')) {
+              probeOutcome = 'rejected';
+              probeReason = 'Manifesto HLS retornou HTML disfarçado de playlist';
+            } else if (!snippet.includes('#EXTM3U')) {
+              probeOutcome = 'rejected';
+              probeReason = 'Manifesto HLS inválido (ausência de cabeçalho #EXTM3U)';
+            }
+          }
         }
         // A Range request may be ignored by the origin. Never prefetch the movie.
-        await resp.body?.cancel();
+        await resp.body?.cancel().catch(() => {});
       } catch (err: any) {
-        // Se a rota falhar por CORS direto no frontend, não rejeita imediatamente se for stream HLS conhecido
+        // Timeout ou CORS direto no navegador NÃO é pronto nem rejeitado definitivo: fica pendente com TTL curto (3m)
+        probeOutcome = 'pending';
         if (err?.name === 'AbortError') {
-          probeReason = 'Tempo limite de resposta do servidor da fonte (4s)';
+          probeReason = 'Tempo limite de resposta do servidor da fonte (4s) — pendente de confirmação no player';
+        } else {
+          probeReason = 'Sonda direta bloqueada por CORS/rede — pendente de confirmação no player';
         }
       }
     }
 
-    if (!isAccessible) {
+    if (probeOutcome === 'rejected') {
       return {
         mediaId: context.mediaId,
         sourceId: sourceKey,
@@ -489,6 +524,30 @@ export class MediaSourceValidationService {
         validationState: 'rejected',
         lastChecked: now,
         rejectionReason: probeReason,
+        originalStream: stream
+      };
+    }
+
+    if (probeOutcome === 'pending') {
+      return {
+        mediaId: context.mediaId,
+        sourceId: sourceKey,
+        providerId,
+        providerName,
+        url: rawUrl,
+        canonicalIdentity: context.canonicalIdentity,
+        season: context.season,
+        episode: context.episode,
+        streamType,
+        audioLanguages,
+        availableAudioTracks: audioTracks,
+        availableResolutions: resolutions,
+        resolutionsByAudioTrack: resolutionsByAudio,
+        hasFunctionalAudio: detectedAudioOk,
+        audioValidationReason: probeReason,
+        availability: 'pending',
+        validationState: 'identity_verified',
+        lastChecked: now,
         originalStream: stream
       };
     }

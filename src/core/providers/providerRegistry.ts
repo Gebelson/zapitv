@@ -24,6 +24,9 @@ import { LruCache } from '../cache/LruCache';
 import { getRememberedSources, prioritizeRememberedSources } from './sourceMemory';
 import { isSourceTechnicallyPlayable, isSourceTemporarilyProblematic } from './sourceReadiness';
 import { isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry, resolveCanonicalEpisodeCoordinates } from '../anime/animeSeasonNormalizer';
+import { providerScheduler, parseRetryAfterMs } from '../stream-engine/providerScheduler';
+import { classifyFailureCategory } from '../stream-engine/sourceStateMachine';
+import type { ProviderHealthDimensions } from '../stream-engine/types';
 
 export type DeliveryCapacity =
   | 'METADATA_ONLY'
@@ -65,6 +68,7 @@ export interface ProviderConfig {
   recentErrorsCount?: number;
   healthState?: ProviderHealthState;
   deliveryCapacity?: DeliveryCapacity;
+  healthDimensions?: ProviderHealthDimensions;
 }
 
 export type ProviderAttemptOutcome =
@@ -436,10 +440,12 @@ class ProviderRegistryService {
 
   public resetCircuitBreakers(): void {
     this.providerFailures.clear();
+    providerScheduler.resetAllForTest();
   }
 
   public resetCircuitBreaker(id: string): void {
     this.providerFailures.delete(id);
+    providerScheduler.resetProviderCircuit(id);
   }
 
   constructor() {
@@ -668,13 +674,40 @@ class ProviderRegistryService {
     const provider = this.providers.find(p => p.id === id);
     if (!provider) throw new Error('Provedor não encontrado');
 
+    const isMetadataOnlyProvider =
+      provider.deliveryCapacity === 'METADATA_ONLY' ||
+      provider.id === 'stremio-cinemeta' ||
+      provider.id === 'stremio-opensubtitles';
+
     if (provider.requiresConfig && !provider.configKey) {
       this.updateProvider(id, {
         status: 'offline',
         latencyMs: undefined,
         lastChecked: new Date().toISOString(),
         errorMessage: provider.configDescription || 'Configuração obrigatória pendente',
-        healthState: 'CONFIGURATION_REQUIRED'
+        healthState: 'CONFIGURATION_REQUIRED',
+        healthDimensions: {
+          providerId: provider.id,
+          providerName: provider.name,
+          enabled: provider.enabled,
+          configured: false,
+          requiresConfiguration: true,
+          isMetadataOnly: isMetadataOnlyProvider,
+          isTorrentOnly: provider.deliveryCapacity === 'TORRENT_ONLY',
+          manifestReachable: false,
+          manifestValid: false,
+          streamEndpointReachable: null,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+          avgDiscoveryMs: 0,
+          avgTtffMs: 0,
+          bufferingRate: 0,
+          lastCheckedAt: Date.now(),
+          lastErrorCategory: 'HTTP_AUTH',
+          lastErrorMessage: provider.configDescription || 'Configuração obrigatória pendente'
+        }
       });
       return this.providers.find(p => p.id === id)!;
     }
@@ -683,14 +716,59 @@ class ProviderRegistryService {
     try {
       if (provider.type === 'stremio-addon') {
         const client = new StremioClient(provider.url);
-        // 1. Validar manifest
+        // 1. Validar manifest (esquema + recursos)
         const manifest = await client.getManifest({ totalTimeoutMs: 5000 });
-        if (!manifest || !manifest.id || !manifest.name) {
-          throw new Error('Manifesto do add-on é inválido');
+        if (!manifest || typeof manifest !== 'object' || !manifest.id || !manifest.name) {
+          throw Object.assign(new Error('Manifesto do add-on é inválido'), { kind: 'INVALID_MANIFEST' });
+        }
+
+        const manifestResources = Array.isArray((manifest as any).resources) ? (manifest as any).resources : [];
+        const supportsStreamResource = manifestResources.length === 0 || manifestResources.some((r: any) =>
+          r === 'stream' || (typeof r === 'object' && r && r.name === 'stream')
+        );
+
+        // Nunca corrompe provedores exclusivamente de metadados/legendas
+        if (isMetadataOnlyProvider || !supportsStreamResource) {
+          const latency = Date.now() - startTime;
+          this.updateProvider(id, {
+            status: 'online',
+            latencyMs: latency,
+            lastChecked: new Date().toISOString(),
+            errorMessage: undefined,
+            healthState: 'MANIFEST_VALID',
+            deliveryCapacity: 'METADATA_ONLY',
+            healthDimensions: {
+              providerId: provider.id,
+              providerName: provider.name,
+              enabled: provider.enabled,
+              configured: true,
+              requiresConfiguration: Boolean(provider.requiresConfig),
+              isMetadataOnly: true,
+              isTorrentOnly: false,
+              manifestReachable: true,
+              manifestValid: true,
+              streamEndpointReachable: null,
+              candidatesReturned: 0,
+              technicallyCompatibleCount: 0,
+              playbackConfirmedCount: 0,
+              circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+              avgDiscoveryMs: latency,
+              avgTtffMs: 0,
+              bufferingRate: 0,
+              lastCheckedAt: Date.now()
+            }
+          });
+          return this.providers.find(p => p.id === id)!;
         }
 
         let deliveryCapacity: DeliveryCapacity = 'NOT_TESTED';
         let healthState: ProviderHealthState = 'MANIFEST_VALID';
+        let streamEndpointReachable = false;
+        let candidatesReturned = 0;
+        let technicallyCompatibleCount = 0;
+        let streamErrorMessage: string | undefined;
+        let streamErrorCategory: ProviderHealthDimensions['lastErrorCategory'];
+        let streamHttpStatus: number | undefined;
 
         // 2. Testar endpoint /stream com item de teste
         const supportedTypes = (manifest.types || ['movie']) as ('movie' | 'series' | 'anime')[];
@@ -699,62 +777,174 @@ class ProviderRegistryService {
 
         try {
           const streamRes = await client.getStreams(testType, testId, { totalTimeoutMs: 5000 });
+          streamEndpointReachable = true;
           healthState = 'STREAM_ENDPOINT_OPERATIONAL';
           if (streamRes && Array.isArray(streamRes.streams) && streamRes.streams.length > 0) {
-            const hasDirect = streamRes.streams.some(s =>
-              Boolean(s.url && (s.url.includes('.m3u8') || s.url.includes('.mp4') || s.url.includes('.webm') || s.url.includes('.mkv') || s.url.includes('/api/proxy')))
+            candidatesReturned = streamRes.streams.length;
+            const directList = streamRes.streams.filter(s =>
+              Boolean(
+                s.url &&
+                !s.url.includes('127.0.0.1:11470') &&
+                !s.url.includes('localhost:11470') &&
+                !s.url.includes('embed') &&
+                !s.url.includes('iframe') &&
+                (s.url.includes('.m3u8') || s.url.includes('.mp4') || s.url.includes('.webm') || s.url.includes('.mpd') || s.url.includes('/api/proxy') || s.sourceType === 'hls' || s.sourceType === 'mp4')
+              )
             );
-            const hasTorrent = streamRes.streams.some(s => Boolean(s.infoHash) || (s.url && s.url.includes('127.0.0.1:11470')));
+            technicallyCompatibleCount = directList.length;
+            const hasDirect = directList.length > 0;
+            const hasTorrent = streamRes.streams.some(s => Boolean(s.infoHash) || (s.url && (s.url.includes('127.0.0.1:11470') || s.url.includes('localhost:11470'))));
             if (hasDirect) {
               deliveryCapacity = 'DIRECT_HTTP_AVAILABLE';
             } else if (hasTorrent) {
               deliveryCapacity = 'TORRENT_ONLY';
             } else {
-              deliveryCapacity = 'PLAYABLE_SOURCE_CONFIRMED';
+              // Nunca promover HTTP 200 ou payloads sem URL direta para PLAYABLE_SOURCE_CONFIRMED
+              deliveryCapacity = 'NO_RESULT_FOR_TEST';
             }
           } else {
             deliveryCapacity = 'NO_RESULT_FOR_TEST';
           }
         } catch (streamErr: any) {
+          streamEndpointReachable = false;
+          streamHttpStatus = streamErr?.status;
+          const classified = classifyFailureCategory({
+            httpStatus: streamErr?.status,
+            errorName: streamErr?.name,
+            message: streamErr?.message
+          });
+          streamErrorCategory = classified.category;
+          streamErrorMessage = streamErr?.message || 'Falha no endpoint /stream';
           if (streamErr?.kind === 'RATE_LIMITED' || streamErr?.status === 429) {
             healthState = 'RATE_LIMITED';
           } else if (streamErr?.kind === 'AUTH_REQUIRED' || streamErr?.status === 401 || streamErr?.status === 403) {
             healthState = 'AUTH_REQUIRED';
+          } else if (classified.category === 'TIMEOUT') {
+            healthState = 'TIMEOUT';
           } else {
             healthState = 'STREAM_ENDPOINT_UNREACHABLE';
           }
         }
 
         const latency = Date.now() - startTime;
+        // Só marca 'online' se /stream respondeu operacionalmente; falha no /stream NUNCA é falso positivo 'online'!
+        const finalStatus: ProviderConfig['status'] = streamEndpointReachable ? 'online' : 'error';
         this.updateProvider(id, {
-          status: 'online',
+          status: finalStatus,
           latencyMs: latency,
           lastChecked: new Date().toISOString(),
-          errorMessage: undefined,
+          errorMessage: streamEndpointReachable ? undefined : streamErrorMessage,
           healthState,
-          deliveryCapacity
+          deliveryCapacity,
+          healthDimensions: {
+            providerId: provider.id,
+            providerName: provider.name,
+            enabled: provider.enabled,
+            configured: true,
+            requiresConfiguration: Boolean(provider.requiresConfig),
+            isMetadataOnly: false,
+            isTorrentOnly: deliveryCapacity === 'TORRENT_ONLY',
+            manifestReachable: true,
+            manifestValid: true,
+            streamEndpointReachable,
+            candidatesReturned,
+            technicallyCompatibleCount,
+            playbackConfirmedCount: 0, // Só pode ser incrementado via confirmação real de frames no player!
+            circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+            httpStatus: streamHttpStatus,
+            avgDiscoveryMs: latency,
+            avgTtffMs: 0,
+            bufferingRate: 0,
+            lastCheckedAt: Date.now(),
+            lastErrorCategory: streamErrorCategory,
+            lastErrorMessage: streamErrorMessage
+          }
         });
       } else {
         const res = await fetch(provider.url, { signal: AbortSignal.timeout(6000) });
-        await res.body?.cancel();
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        await res.body?.cancel().catch(() => {});
         const latency = Date.now() - startTime;
+        const isHtml = contentType.includes('text/html');
+        const okMedia = res.ok && !isHtml;
         this.updateProvider(id, {
-          status: res.ok ? 'online' : 'error',
+          status: okMedia ? 'online' : 'error',
           latencyMs: latency,
           lastChecked: new Date().toISOString(),
-          errorMessage: res.ok ? undefined : `Status HTTP ${res.status}`,
-          healthState: res.ok ? 'STREAM_ENDPOINT_OPERATIONAL' : 'STREAM_ENDPOINT_UNREACHABLE',
-          deliveryCapacity: res.ok ? 'DIRECT_HTTP_AVAILABLE' : 'NOT_TESTED'
+          errorMessage: okMedia ? undefined : (isHtml ? 'Origem retornou HTML em vez de mídia' : `Status HTTP ${res.status}`),
+          healthState: okMedia
+            ? 'STREAM_ENDPOINT_OPERATIONAL'
+            : (res.status === 429 ? 'RATE_LIMITED' : (res.status === 401 || res.status === 403 ? 'AUTH_REQUIRED' : 'STREAM_ENDPOINT_UNREACHABLE')),
+          deliveryCapacity: okMedia ? 'DIRECT_HTTP_AVAILABLE' : 'NOT_TESTED',
+          healthDimensions: {
+            providerId: provider.id,
+            providerName: provider.name,
+            enabled: provider.enabled,
+            configured: true,
+            requiresConfiguration: Boolean(provider.requiresConfig),
+            isMetadataOnly: false,
+            isTorrentOnly: false,
+            manifestReachable: res.ok,
+            manifestValid: okMedia,
+            streamEndpointReachable: okMedia,
+            candidatesReturned: okMedia ? 1 : 0,
+            technicallyCompatibleCount: okMedia ? 1 : 0,
+            playbackConfirmedCount: 0,
+            circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+            httpStatus: res.status,
+            avgDiscoveryMs: latency,
+            avgTtffMs: 0,
+            bufferingRate: 0,
+            lastCheckedAt: Date.now(),
+            lastErrorCategory: okMedia ? undefined : classifyFailureCategory({ httpStatus: res.status, message: isHtml ? 'text/html' : undefined }).category
+          }
         });
       }
     } catch (err: any) {
+      const classified = classifyFailureCategory({
+        httpStatus: err?.status,
+        errorName: err?.name,
+        message: err?.message
+      });
+      const healthState: ProviderHealthState =
+        err?.status === 429 || err?.kind === 'RATE_LIMITED'
+          ? 'RATE_LIMITED'
+          : (err?.status === 401 || err?.status === 403 || err?.kind === 'AUTH_REQUIRED')
+            ? 'AUTH_REQUIRED'
+            : classified.category === 'TIMEOUT'
+              ? 'TIMEOUT'
+              : 'MANIFEST_UNREACHABLE';
+
       this.updateProvider(id, {
         status: 'error',
         latencyMs: Date.now() - startTime,
         lastChecked: new Date().toISOString(),
-        errorMessage: err.message || 'Falha de conexão',
-        healthState: 'MANIFEST_UNREACHABLE',
-        deliveryCapacity: 'NOT_TESTED'
+        errorMessage: err?.message || 'Falha de conexão',
+        healthState,
+        deliveryCapacity: isMetadataOnlyProvider ? 'METADATA_ONLY' : 'NOT_TESTED',
+        healthDimensions: {
+          providerId: provider.id,
+          providerName: provider.name,
+          enabled: provider.enabled,
+          configured: !(provider.requiresConfig && !provider.configKey),
+          requiresConfiguration: Boolean(provider.requiresConfig),
+          isMetadataOnly: isMetadataOnlyProvider,
+          isTorrentOnly: provider.deliveryCapacity === 'TORRENT_ONLY',
+          manifestReachable: err?.kind === 'INVALID_MANIFEST',
+          manifestValid: false,
+          streamEndpointReachable: false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+          httpStatus: err?.status,
+          avgDiscoveryMs: Date.now() - startTime,
+          avgTtffMs: 0,
+          bufferingRate: 0,
+          lastCheckedAt: Date.now(),
+          lastErrorCategory: classified.category,
+          lastErrorMessage: err?.message || 'Falha de conexão'
+        }
       });
     }
 
@@ -876,6 +1066,20 @@ class ProviderRegistryService {
       if (!options?.bypassNegativeCache) {
         const cachedNeg = this.negativeCache.get(cacheKey);
         if (cachedNeg && !cachedNeg.inconclusive && (Date.now() - cachedNeg.timestamp) < 15000) {
+          if (options?.onProviderResult) {
+            const providers = this.getEligibleProviders(type);
+            for (const p of providers) {
+              options.onProviderResult({
+                providerId: p.id,
+                providerName: p.name,
+                durationMs: 0,
+                outcome: 'SUCCESS_EMPTY',
+                success: true,
+                streamCount: 0,
+                isTimeout: false
+              });
+            }
+          }
           releaseListener();
           return Promise.resolve([]);
         }
@@ -945,7 +1149,8 @@ class ProviderRegistryService {
     const effectiveGen = generation ?? this.cacheGeneration;
     const activeSignal = sharedSignal || options?.signal;
 
-    if (options?.forceRefresh || options?.isRetryAttempt || options?.bypassNegativeCache) {
+    // Só reseta circuit breakers em refresh explícito do usuário (NUNCA em retry automático de fase 2!)
+    if (options?.forceRefresh && !options?.isRetryAttempt) {
       this.resetCircuitBreakers();
     }
 
@@ -1358,11 +1563,13 @@ class ProviderRegistryService {
         let providerStreamCount = 0;
         let providerError: string | undefined;
         let httpStatusCode: number | undefined;
+        let retryAfterMs: number | undefined;
         let rawResponse: any = null;
 
-        // Circuit breaker check: se em cooldown por 4 falhas consecutivas, pula
+        // Circuit breaker check (short-circuit em legacyBlocked ANTES de consumir sonda HALF_OPEN no scheduler!)
         const failureRecord = this.providerFailures.get(addon.id);
-        if (failureRecord && failureRecord.cooldownUntil && Date.now() < failureRecord.cooldownUntil) {
+        const legacyBlocked = Boolean(failureRecord && failureRecord.cooldownUntil && Date.now() < failureRecord.cooldownUntil);
+        if (legacyBlocked) {
           providerOutcomes.set(addon.id, 'SKIPPED');
           const detail: ProviderAttemptDetail = {
             providerId: addon.id,
@@ -1373,6 +1580,24 @@ class ProviderRegistryService {
             isTimeout: false,
             success: false,
             error: 'Provedor em cooldown temporário'
+          };
+          options?.onProviderResult?.(detail);
+          return [];
+        }
+        const schedulerDecision = providerScheduler.checkGate(addon.id);
+        if (!schedulerDecision.allowed) {
+          providerOutcomes.set(addon.id, 'SKIPPED');
+          const detail: ProviderAttemptDetail = {
+            providerId: addon.id,
+            providerName: addon.name,
+            durationMs: 0,
+            outcome: 'SKIPPED',
+            streamCount: 0,
+            isTimeout: false,
+            success: false,
+            error: schedulerDecision.reason === 'rate_limited'
+              ? 'Provedor em pausa por rate-limit (HTTP 429)'
+              : 'Circuit breaker aberto temporariamente'
           };
           options?.onProviderResult?.(detail);
           return [];
@@ -1420,6 +1645,11 @@ class ProviderRegistryService {
             providerError = err?.message || 'Falha na consulta primária';
             if (err && err.status) {
               httpStatusCode = err.status;
+            }
+            if (err && (err.retryAfterMs || err.retryAfter)) {
+              retryAfterMs = typeof err.retryAfterMs === 'number'
+                ? err.retryAfterMs
+                : parseRetryAfterMs(String(err.retryAfter));
             }
             return null;
           });
@@ -1594,14 +1824,29 @@ class ProviderRegistryService {
 
           providerOutcomes.set(addon.id, outcome);
 
-          // Resposta com 200 OK (com ou sem streams) ZERA as falhas.
-          // Penaliza EXCLUSIVAMENTE falhas reais de rede, conexão ou timeouts de infraestrutura se NÃO cancelado pelo usuário.
-          if (outcome === 'SUCCESS_WITH_STREAMS' || outcome === 'SUCCESS_EMPTY') {
+          // Resposta com 200 OK (com ou sem streams) ZERA as falhas e fecha o circuit breaker.
+          // Cancelamento libera eventual sonda HALF_OPEN sem penalizar; falhas reais atualizam o breaker.
+          if (userAborted) {
+            providerScheduler.releaseHalfOpenProbe(addon.id);
+          } else if (outcome === 'SUCCESS_WITH_STREAMS' || outcome === 'SUCCESS_EMPTY') {
             this.providerFailures.delete(addon.id);
+            providerScheduler.recordSuccess(addon.id);
+          } else if (httpStatusCode === 429 && !userAborted) {
+            const effectiveCooldown = Math.max(5_000, Math.min(300_000, retryAfterMs || 30_000));
+            const currentFailures = (this.providerFailures.get(addon.id)?.count || 0) + 1;
+            this.providerFailures.set(addon.id, { count: currentFailures, cooldownUntil: Date.now() + effectiveCooldown });
+            providerScheduler.recordRateLimit(addon.id, effectiveCooldown, providerError);
           } else if ((outcome === 'TIMEOUT' || outcome === 'NETWORK_FAILURE' || (httpStatusCode && httpStatusCode >= 500)) && !userAborted) {
             const currentFailures = (this.providerFailures.get(addon.id)?.count || 0) + 1;
             const cooldownUntil = currentFailures >= 4 ? Date.now() + 60000 : 0;
             this.providerFailures.set(addon.id, { count: currentFailures, cooldownUntil });
+            const failureCat = classifyFailureCategory({
+              httpStatus: httpStatusCode,
+              message: providerError
+            }).category;
+            providerScheduler.recordFailure(addon.id, failureCat, providerError);
+          } else {
+            providerScheduler.releaseHalfOpenProbe(addon.id);
           }
 
           const providerQueryConcluded = outcome === 'SUCCESS_WITH_STREAMS' || outcome === 'SUCCESS_EMPTY';

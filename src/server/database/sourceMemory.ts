@@ -10,7 +10,10 @@ export type SourceOutcome = 'success' | 'startup_failure' | 'playback_failure';
 const permittedProviders = new Set([
   'zapitv-show-subtitle-pt-br', 'zapitv-mico-leao-dublado', 'froststream-http',
   'fenixflix-animes', 'torrentio-brazuca', 'torrentio-global', 'magnetflix-animes',
-  'zapitv-cinema-aberto', 'zapitv-public-domain', 'stremio-public-domain-web',
+  'zapitv-cinema-aberto', 'zapitv-archive-org', 'zapitv-wikimedia-commons',
+  'zapitv-open-culture', 'zapitv-blender-open', 'zapitv-public-domain',
+  'stremio-public-domain-web', 'cinetorrent-pt', 'thepiratebay-plus',
+  'brazuca-torrents', 'orion-addon', 'my-cine', 'aiostreams',
   'zapitv-verified', 'zapitv-series', 'zapitv-catalog',
 ]);
 

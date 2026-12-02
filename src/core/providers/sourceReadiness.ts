@@ -1,5 +1,6 @@
 import type { StremioStream } from '../stremio/stremioTypes';
 import { sanitizePlaybackReason } from '../tracking/mediaLoadingTracker';
+import { deviceCapabilityDetector } from '../stream-engine/deviceCapabilityDetector';
 
 /**
  * Os 4 estados canônicos do ciclo de vida de uma fonte na ZapiTV:
@@ -17,6 +18,7 @@ export type SourceLifecycleStage =
 export type PlaybackPlatform =
   | 'firetv'
   | 'android_mobile'
+  | 'ios_safari'
   | 'desktop_chrome'
   | 'desktop_safari'
   | 'smart_tv_tizen'
@@ -45,7 +47,8 @@ const PROBLEMATIC_COOLDOWN_MS = 15 * 60 * 1000;
 const problematicSources = new Map<string, ProblematicSourceRecord>();
 
 /**
- * Detecta o perfil de hardware e ambiente de execução do dispositivo ativo.
+ * Detecta o perfil de hardware e ambiente de execução do dispositivo ativo
+ * delegando ao detector real do Smart Stream Engine (canPlayType + MediaSource + UA).
  */
 export function getDevicePlaybackProfile(): DevicePlaybackProfile {
   if (typeof window === 'undefined') {
@@ -60,37 +63,25 @@ export function getDevicePlaybackProfile(): DevicePlaybackProfile {
     };
   }
 
-  const ua = (navigator.userAgent || '').toLowerCase();
-  const isHttpsOrigin = window.location.protocol === 'https:';
-
-  // Detecção de Fire TV / Silk Browser
-  const isFireTv = ua.includes('aft') || ua.includes('firetv') || ua.includes('silk') || ua.includes('amazonwebappplatform');
-  // Detecção de Tizen / webOS
-  const isTizen = ua.includes('tizen') || ua.includes('smart-tv');
-  const isWebOs = ua.includes('webos') || ua.includes('netcast');
-  // Detecção de Mobile
-  const isMobile = /android|iphone|ipad|ipod|windows phone/i.test(ua) && !isFireTv && !isTizen && !isWebOs;
-  // Detecção de Safari Desktop
-  const isSafari = /^((?!chrome|android).)*safari/i.test(ua) && !isMobile;
+  const cap = deviceCapabilityDetector.detect();
 
   let platform: PlaybackPlatform = 'generic_web';
-  if (isFireTv) platform = 'firetv';
-  else if (isTizen) platform = 'smart_tv_tizen';
-  else if (isWebOs) platform = 'smart_tv_webos';
-  else if (isMobile) platform = 'android_mobile';
-  else if (isSafari) platform = 'desktop_safari';
+  if (cap.platform === 'fire_tv') platform = 'firetv';
+  else if (cap.os === 'tizen') platform = 'smart_tv_tizen';
+  else if (cap.os === 'webos') platform = 'smart_tv_webos';
+  else if (cap.platform === 'ios') platform = 'ios_safari';
+  else if (cap.platform === 'android_mobile') platform = 'android_mobile';
+  else if (cap.browser === 'safari') platform = 'desktop_safari';
   else platform = 'desktop_chrome';
-
-  const isTv = isFireTv || isTizen || isWebOs || window.location.pathname.startsWith('/tv') || window.location.search.includes('tv=1');
 
   return {
     platform,
-    isTv,
-    isMobile,
-    prefersHlsOverMp4: isTv || isMobile,
-    supportsHevc: isTv && !ua.includes('aftm'), // Fire TV Stick Lite / modelos antigos podem ter limitação
-    supportsEac3: isTv, // Smart TVs geralmente possuem passthrough HDMI ARC
-    isHttpsOrigin,
+    isTv: cap.isTv,
+    isMobile: cap.isMobile,
+    prefersHlsOverMp4: cap.prefersHls,
+    supportsHevc: cap.videoCodecs.hevc,
+    supportsEac3: cap.audioCodecs.eac3,
+    isHttpsOrigin: cap.isHttpsOrigin,
   };
 }
 

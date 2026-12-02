@@ -25,6 +25,21 @@ export type ProviderHealthState =
   | 'TIMEOUT'
   | 'TEMPORARILY_UNAVAILABLE';
 
+export interface AddonHealthProbeDimensions {
+  measured: boolean;
+  manifestReachable: boolean;
+  manifestValid: boolean;
+  streamEndpointReachable: boolean | null;
+  candidatesReturned: number;
+  technicallyCompatibleCount: number;
+  playbackConfirmedCount: number;
+  httpStatus?: number;
+  retryAfterMs?: number;
+  latencyMs?: number;
+  lastErrorCategory?: string;
+  lastErrorMessage?: string;
+}
+
 export interface AuthorizedAddonDefinition {
   id: string;
   name: string;
@@ -45,6 +60,8 @@ export interface AuthorizedAddonDefinition {
   priority?: number;
   failureCount: number;
   circuitBreakerUntil?: number;
+  rateLimitedUntil?: number;
+  healthDimensions?: AddonHealthProbeDimensions;
 }
 
 export const FACTORY_AUTHORIZED_ADDONS: AuthorizedAddonDefinition[] = [
@@ -392,6 +409,7 @@ class AuthorizedAddonsRegistry {
   private static instance: AuthorizedAddonsRegistry | null = null;
   private addons: Map<string, AuthorizedAddonDefinition> = new Map();
   private adminApprovedOrigins: Set<string> = new Set();
+  private ephemeralCircuits: Map<string, { failureCount: number; circuitBreakerUntil?: number; rateLimitedUntil?: number }> = new Map();
 
   private constructor() {
     for (const addon of FACTORY_AUTHORIZED_ADDONS) {
@@ -460,23 +478,34 @@ class AuthorizedAddonsRegistry {
   public updateAddonConfig(id: string, updates: Partial<AuthorizedAddonDefinition>): void {
     const addon = this.addons.get(id);
     if (addon) {
-      Object.assign(addon, updates);
+      const nextBaseUrl = updates.baseUrl || addon.baseUrl;
+      let nextOrigin = updates.origin || addon.origin;
+      if (updates.baseUrl && !updates.origin) {
+        try {
+          nextOrigin = updates.baseUrl.startsWith('http') ? new URL(updates.baseUrl).origin : 'internal';
+        } catch {}
+      }
+      Object.assign(addon, updates, { baseUrl: nextBaseUrl, origin: nextOrigin });
     } else if (updates.baseUrl) {
+      let computedOrigin = 'internal';
+      try {
+        computedOrigin = updates.origin || (updates.baseUrl.startsWith('http') ? new URL(updates.baseUrl).origin : 'internal');
+      } catch {}
       this.addons.set(id, {
         id,
         name: updates.name || id,
         baseUrl: updates.baseUrl,
-        origin: updates.origin || (updates.baseUrl.startsWith('http') ? new URL(updates.baseUrl).origin : 'internal'),
         supportedTypes: updates.supportedTypes || ['movie', 'series', 'anime'],
         supportedResources: updates.supportedResources || ['manifest', 'stream'],
         requiresConfig: Boolean(updates.requiresConfig),
         preferredMethod: updates.preferredMethod || 'direct',
         corsSupport: updates.corsSupport || 'full',
         timeoutPolicy: updates.timeoutPolicy || { directTimeoutMs: 3000, maxBudgetMs: 6000 },
-        healthState: updates.healthState || 'STREAM_ENDPOINT_OPERATIONAL',
+        healthState: updates.healthState || 'MANIFEST_VALID',
         deliveryCapacity: updates.deliveryCapacity || 'NOT_TESTED',
         failureCount: 0,
-        ...updates
+        ...updates,
+        origin: computedOrigin
       });
     }
   }
@@ -501,6 +530,7 @@ class AuthorizedAddonsRegistry {
   }
 
   public resetCircuitBreakers(): void {
+    this.ephemeralCircuits.clear();
     for (const addon of this.addons.values()) {
       addon.failureCount = 0;
       addon.circuitBreakerUntil = undefined;
@@ -511,6 +541,7 @@ class AuthorizedAddonsRegistry {
   }
 
   public resetAddonCircuitBreaker(id: string): void {
+    this.ephemeralCircuits.delete(id);
     const addon = this.addons.get(id);
     if (addon) {
       addon.failureCount = 0;
@@ -525,54 +556,125 @@ class AuthorizedAddonsRegistry {
     id: string,
     health: ProviderHealthState,
     capacity?: DeliveryCapacity,
-    failureIncrement = false
+    failureIncrement = false,
+    dimensions?: Partial<AddonHealthProbeDimensions>
   ): void {
-    let addon = this.addons.get(id);
+    const addon = this.addons.get(id);
+    // Nunca fabrica origens `.test` artificiais para IDs desconhecidos (proteção SSRF/allowlist);
+    // rastreia estado de circuit breaker isoladamente em ephemeralCircuits sem poluir getAuthorizedOrigins().
     if (!addon) {
-      addon = {
-        id,
-        name: id,
-        baseUrl: 'https://' + id + '.test',
-        origin: 'https://' + id + '.test',
-        supportedTypes: ['movie', 'series', 'anime'],
-        supportedResources: ['manifest', 'stream'],
-        requiresConfig: false,
-        preferredMethod: 'direct',
-        corsSupport: 'full',
-        timeoutPolicy: { directTimeoutMs: 3000, maxBudgetMs: 6000 },
-        healthState: health,
-        deliveryCapacity: capacity || 'NOT_TESTED',
-        failureCount: 0
-      };
-      this.addons.set(id, addon);
+      const eph = this.ephemeralCircuits.get(id) || { failureCount: 0 };
+      if (health === 'RATE_LIMITED') {
+        const waitMs = Math.min(300_000, Math.max(5_000, dimensions?.retryAfterMs ?? 45_000));
+        eph.rateLimitedUntil = Date.now() + waitMs;
+      }
+      if (failureIncrement) {
+        eph.failureCount += 1;
+        if (eph.failureCount >= 4) {
+          eph.circuitBreakerUntil = Date.now() + 60_000;
+        }
+      } else {
+        eph.failureCount = 0;
+        eph.circuitBreakerUntil = undefined;
+        if (health !== 'RATE_LIMITED') eph.rateLimitedUntil = undefined;
+      }
+      this.ephemeralCircuits.set(id, eph);
+      return;
     }
 
+    const isMetadataOnly = addon.deliveryCapacity === 'METADATA_ONLY' || !addon.supportedResources.includes('stream');
     addon.healthState = health;
-    if (capacity) addon.deliveryCapacity = capacity;
+    // Jamais corrompe METADATA_ONLY em capacidade de stream
+    if (capacity && !(isMetadataOnly && capacity !== 'METADATA_ONLY')) {
+      addon.deliveryCapacity = capacity;
+    }
     addon.lastChecked = new Date().toISOString();
+
+    if (dimensions) {
+      addon.healthDimensions = {
+        measured: true,
+        manifestReachable: false,
+        manifestValid: false,
+        streamEndpointReachable: isMetadataOnly ? null : false,
+        candidatesReturned: 0,
+        technicallyCompatibleCount: 0,
+        playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+        ...addon.healthDimensions,
+        ...dimensions
+      };
+    }
+
+    if (health === 'RATE_LIMITED') {
+      const waitMs = Math.min(300_000, Math.max(5_000, dimensions?.retryAfterMs ?? 45_000));
+      addon.rateLimitedUntil = Date.now() + waitMs;
+    }
 
     if (failureIncrement) {
       addon.failureCount += 1;
-      // Circuit breaker: após 4 falhas consecutivas de rede/timeout, resfria por 60 segundos
+      // Circuit breaker: após 4 falhas consecutivas de rede/timeout/5xx, resfria por 60 segundos
       if (addon.failureCount >= 4) {
         addon.circuitBreakerUntil = Date.now() + 60_000;
-        addon.healthState = 'TEMPORARILY_UNAVAILABLE';
+        if (health !== 'RATE_LIMITED' && health !== 'AUTH_REQUIRED' && health !== 'CONFIGURATION_REQUIRED') {
+          addon.healthState = 'TEMPORARILY_UNAVAILABLE';
+        }
       }
     } else {
       addon.failureCount = 0;
       addon.circuitBreakerUntil = undefined;
+      if (health !== 'RATE_LIMITED') {
+        addon.rateLimitedUntil = undefined;
+      }
     }
+  }
+
+  public getAddonDimensions(addon: AuthorizedAddonDefinition): AddonHealthProbeDimensions {
+    if (addon.healthDimensions) {
+      return addon.healthDimensions;
+    }
+    const isMetadataOnly = addon.deliveryCapacity === 'METADATA_ONLY' || !addon.supportedResources.includes('stream');
+    return {
+      measured: Boolean(addon.lastChecked),
+      manifestReachable: Boolean(addon.lastChecked) && addon.healthState !== 'MANIFEST_UNREACHABLE',
+      manifestValid: Boolean(addon.lastChecked) && (addon.healthState === 'MANIFEST_VALID' || addon.healthState === 'STREAM_ENDPOINT_OPERATIONAL'),
+      streamEndpointReachable: isMetadataOnly || addon.requiresConfig ? null : (Boolean(addon.lastChecked) && addon.healthState === 'STREAM_ENDPOINT_OPERATIONAL'),
+      candidatesReturned: 0,
+      technicallyCompatibleCount: 0,
+      playbackConfirmedCount: 0
+    };
   }
 
   public isCircuitBreakerOpen(id: string): boolean {
     const addon = this.addons.get(id);
-    if (!addon || !addon.circuitBreakerUntil) return false;
+    if (!addon) {
+      const eph = this.ephemeralCircuits.get(id);
+      if (!eph || !eph.circuitBreakerUntil) return false;
+      if (Date.now() < eph.circuitBreakerUntil) return true;
+      eph.circuitBreakerUntil = undefined;
+      eph.failureCount = 0;
+      return false;
+    }
+    if (!addon.circuitBreakerUntil) return false;
     if (Date.now() < addon.circuitBreakerUntil) {
       return true;
     }
-    // Cooldown expirado: reseta circuito para permitir nova tentativa
+    // Cooldown expirado: reseta circuito para permitir nova tentativa (half-open)
     addon.circuitBreakerUntil = undefined;
     addon.failureCount = 0;
+    return false;
+  }
+
+  public isRateLimited(id: string): boolean {
+    const addon = this.addons.get(id);
+    if (!addon) {
+      const eph = this.ephemeralCircuits.get(id);
+      if (!eph || !eph.rateLimitedUntil) return false;
+      if (Date.now() < eph.rateLimitedUntil) return true;
+      eph.rateLimitedUntil = undefined;
+      return false;
+    }
+    if (!addon.rateLimitedUntil) return false;
+    if (Date.now() < addon.rateLimitedUntil) return true;
+    addon.rateLimitedUntil = undefined;
     return false;
   }
 }

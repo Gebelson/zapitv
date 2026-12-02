@@ -4051,11 +4051,13 @@ async function executeHttpRequest(url, timeoutMs, userSignal) {
       } catch {
       }
     }
+    const retryAfter = response2.headers?.get?.("retry-after") || void 0;
     return {
       ok: response2.ok,
       status: response2.status,
       text: text2,
-      json
+      json,
+      retryAfter
     };
   } catch (err) {
     if (userSignal?.aborted) {
@@ -4105,6 +4107,7 @@ var init_stremioClient = __esm({
         this.directFailed = params.directFailed;
         this.proxyFailed = params.proxyFailed;
         this.rawMessage = params.rawMessage || params.message;
+        this.retryAfter = params.retryAfter;
       }
     };
     StremioClient = class _StremioClient {
@@ -4185,7 +4188,8 @@ var init_stremioClient = __esm({
               status: result.status,
               endpoint: url,
               url,
-              rawMessage: result.text
+              rawMessage: result.text,
+              retryAfter: result.retryAfter || (typeof result.json?.retryAfter === "string" || typeof result.json?.retryAfter === "number" ? String(result.json.retryAfter) : void 0)
             });
           }
           if (result.json !== void 0) {
@@ -4267,7 +4271,8 @@ var init_stremioClient = __esm({
               kind: result.status === 429 ? "RATE_LIMITED" : "HTTP_ERROR",
               status: result.status,
               endpoint,
-              url: directUrl
+              url: directUrl,
+              retryAfter: result.retryAfter || (typeof result.json?.retryAfter === "string" || typeof result.json?.retryAfter === "number" ? String(result.json.retryAfter) : void 0)
             });
           }
           if (result.json !== void 0) {
@@ -4332,7 +4337,8 @@ var init_stremioClient = __esm({
               url: proxyUrl,
               directFailed: Boolean(directError),
               proxyFailed: true,
-              rawMessage: proxyResult.text
+              rawMessage: proxyResult.text,
+              retryAfter: proxyResult.retryAfter || (typeof proxyResult.json?.retryAfter === "string" || typeof proxyResult.json?.retryAfter === "number" ? String(proxyResult.json.retryAfter) : void 0)
             });
           }
           if (proxyResult.json !== void 0) {
@@ -4370,7 +4376,8 @@ var init_stremioClient = __esm({
             url: directUrl,
             directFailed: Boolean(directError),
             proxyFailed: true,
-            rawMessage: proxyErr?.rawMessage || directError?.rawMessage
+            rawMessage: proxyErr?.rawMessage || directError?.rawMessage,
+            retryAfter: proxyErr?.retryAfter || directError?.retryAfter
           });
         }
       }
@@ -7531,7 +7538,7 @@ var init_subtitleService = __esm({
 });
 
 // src/core/providers/mediaSourceValidationService.ts
-var STORAGE_VALIDATED_SOURCES_KEY, VALIDATION_CACHE_TTL_MS, REJECTED_CACHE_TTL_MS, MediaSourceValidationService, mediaSourceValidationService;
+var STORAGE_VALIDATED_SOURCES_KEY, VALIDATION_CACHE_TTL_MS, REJECTED_CACHE_TTL_MS, TRANSIENT_CACHE_TTL_MS, MediaSourceValidationService, mediaSourceValidationService;
 var init_mediaSourceValidationService = __esm({
   "src/core/providers/mediaSourceValidationService.ts"() {
     init_sourceConfidenceEngine();
@@ -7539,9 +7546,10 @@ var init_mediaSourceValidationService = __esm({
     init_videoAdBlocker();
     init_audioPreferenceService();
     init_subtitlePreferenceService();
-    STORAGE_VALIDATED_SOURCES_KEY = "zapitv_validated_sources_v5_canonical";
+    STORAGE_VALIDATED_SOURCES_KEY = "zapitv_validated_sources_v6_smart_engine";
     VALIDATION_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
     REJECTED_CACHE_TTL_MS = 6 * 60 * 60 * 1e3;
+    TRANSIENT_CACHE_TTL_MS = 3 * 60 * 1e3;
     MediaSourceValidationService = class _MediaSourceValidationService {
       constructor() {
         this.cache = /* @__PURE__ */ new Map();
@@ -7575,7 +7583,7 @@ var init_mediaSourceValidationService = __esm({
               const now = Date.now();
               for (const item of parsed) {
                 if (item && item.sourceId && item.lastChecked) {
-                  const ttl = item.availability === "rejected" ? REJECTED_CACHE_TTL_MS : VALIDATION_CACHE_TTL_MS;
+                  const ttl = item.availability === "rejected" ? REJECTED_CACHE_TTL_MS : item.availability === "ready" ? VALIDATION_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS;
                   if (now - item.lastChecked < ttl) {
                     if (item.canonicalIdentity && item.originalStream) {
                       const conf = sourceConfidenceEngine.evaluate(item.originalStream, item.canonicalIdentity);
@@ -7676,8 +7684,12 @@ var init_mediaSourceValidationService = __esm({
       async validateSource(stream, context) {
         const sourceKey = this.getSourceKey(context.mediaId, stream, context.season, context.episode);
         const cached = this.cache.get(sourceKey);
-        if (cached && Date.now() - cached.lastChecked < VALIDATION_CACHE_TTL_MS) {
-          return cached;
+        if (cached) {
+          const effectiveTtl = cached.availability === "rejected" ? REJECTED_CACHE_TTL_MS : cached.availability === "ready" ? VALIDATION_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS;
+          if (Date.now() - cached.lastChecked < effectiveTtl) {
+            return cached;
+          }
+          this.cache.delete(sourceKey);
         }
         const inFlight = this.validationPromises.get(sourceKey);
         if (inFlight) {
@@ -7839,13 +7851,13 @@ var init_mediaSourceValidationService = __esm({
           });
           resolutionsByAudio["original"] = [...resolutions];
         }
-        let isAccessible = true;
+        let probeOutcome = "ready";
         let probeReason = "Stream acess\xEDvel";
         let detectedAudioOk = true;
         const isTorrentEngineUrl = rawUrl.includes("127.0.0.1:11470") || rawUrl.includes("localhost:11470") || Boolean(stream.infoHash) || Boolean(stream.isTorrent);
         if (isTorrentEngineUrl) {
-          isAccessible = true;
-          probeReason = "Stream via Stremio Streaming Server / Torrent";
+          probeOutcome = stream.behaviorHints?.notWebReady === false ? "ready" : "rejected";
+          probeReason = probeOutcome === "ready" ? "Stream via Stremio Streaming Server / Torrent" : "Fonte torrent requer motor P2P/Stremio local n\xE3o dispon\xEDvel";
         } else if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
           try {
             const probeUrl = rawUrl;
@@ -7853,26 +7865,49 @@ var init_mediaSourceValidationService = __esm({
             const timeoutId = setTimeout(() => controller.abort(), 4e3);
             const resp = await fetch(probeUrl, {
               method: "GET",
-              headers: { Range: "bytes=0-1024" },
+              headers: { Range: "bytes=0-2048" },
               signal: controller.signal
             });
             clearTimeout(timeoutId);
-            const contentType = resp.headers.get("content-type") || "";
-            if (contentType.includes("text/html") && !rawUrl.includes(".m3u8")) {
-              isAccessible = false;
+            const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+            if (contentType.includes("text/html") || contentType.includes("application/xhtml")) {
+              probeOutcome = "rejected";
               probeReason = "Servidor retornou p\xE1gina HTML de erro ou dom\xEDnio estacionado";
+            } else if (resp.status === 429 || resp.status >= 500) {
+              probeOutcome = "pending";
+              probeReason = `Falha transit\xF3ria do servidor de origem (HTTP ${resp.status})`;
             } else if (resp.status >= 400 && resp.status !== 416) {
-              isAccessible = false;
+              probeOutcome = "rejected";
               probeReason = `Servidor respondeu com c\xF3digo de erro HTTP ${resp.status}`;
+            } else if (streamType === "hls" && resp.body) {
+              const reader = resp.body.getReader();
+              const chunk = await reader.read().catch(() => ({ value: void 0, done: true }));
+              await reader.cancel().catch(() => {
+              });
+              if (chunk.value && chunk.value.byteLength > 0) {
+                const snippet = new TextDecoder().decode(chunk.value.slice(0, 2048)).trim();
+                const lower = snippet.toLowerCase();
+                if (lower.startsWith("<!doctype html") || lower.startsWith("<html")) {
+                  probeOutcome = "rejected";
+                  probeReason = "Manifesto HLS retornou HTML disfar\xE7ado de playlist";
+                } else if (!snippet.includes("#EXTM3U")) {
+                  probeOutcome = "rejected";
+                  probeReason = "Manifesto HLS inv\xE1lido (aus\xEAncia de cabe\xE7alho #EXTM3U)";
+                }
+              }
             }
-            await resp.body?.cancel();
+            await resp.body?.cancel().catch(() => {
+            });
           } catch (err) {
+            probeOutcome = "pending";
             if (err?.name === "AbortError") {
-              probeReason = "Tempo limite de resposta do servidor da fonte (4s)";
+              probeReason = "Tempo limite de resposta do servidor da fonte (4s) \u2014 pendente de confirma\xE7\xE3o no player";
+            } else {
+              probeReason = "Sonda direta bloqueada por CORS/rede \u2014 pendente de confirma\xE7\xE3o no player";
             }
           }
         }
-        if (!isAccessible) {
+        if (probeOutcome === "rejected") {
           return {
             mediaId: context.mediaId,
             sourceId: sourceKey,
@@ -7892,6 +7927,29 @@ var init_mediaSourceValidationService = __esm({
             validationState: "rejected",
             lastChecked: now,
             rejectionReason: probeReason,
+            originalStream: stream
+          };
+        }
+        if (probeOutcome === "pending") {
+          return {
+            mediaId: context.mediaId,
+            sourceId: sourceKey,
+            providerId,
+            providerName,
+            url: rawUrl,
+            canonicalIdentity: context.canonicalIdentity,
+            season: context.season,
+            episode: context.episode,
+            streamType,
+            audioLanguages,
+            availableAudioTracks: audioTracks,
+            availableResolutions: resolutions,
+            resolutionsByAudioTrack: resolutionsByAudio,
+            hasFunctionalAudio: detectedAudioOk,
+            audioValidationReason: probeReason,
+            availability: "pending",
+            validationState: "identity_verified",
+            lastChecked: now,
             originalStream: stream
           };
         }
@@ -12599,10 +12657,699 @@ var init_constants = __esm({
   }
 });
 
+// src/core/stream-engine/deviceCapabilityDetector.ts
+function parseStreamTechnicalMetadata(stream) {
+  const url = String(stream.url || "").trim();
+  const lowerUrl = url.toLowerCase();
+  const text2 = `${stream.name || ""} ${stream.title || ""} ${stream.description || ""} ${lowerUrl}`.toLowerCase();
+  let protocol = "unknown";
+  let container = "unknown";
+  if (stream.infoHash || lowerUrl.startsWith("magnet:") || lowerUrl.includes("127.0.0.1:11470")) {
+    protocol = "torrent";
+  } else if (stream.ytId || /youtube\.com|youtu\.be|embed|player\.php|\.html?(?:\?|$)/i.test(lowerUrl)) {
+    protocol = "embed";
+  } else if (lowerUrl.includes(".m3u8") || /\bhls\b|master\.m3u8|playlist\.m3u8/i.test(text2)) {
+    protocol = "hls";
+    container = "m3u8";
+  } else if (lowerUrl.includes(".mpd") || /\bdash\b|manifest\.mpd/i.test(text2)) {
+    protocol = "dash";
+    container = "mpd";
+  } else if (/^https?:\/\//i.test(url)) {
+    protocol = "http_direct";
+    if (lowerUrl.includes(".webm")) container = "webm";
+    else if (lowerUrl.includes(".mkv") || /\bmkv\b/.test(text2)) container = "mkv";
+    else if (lowerUrl.includes(".ts") && !lowerUrl.includes(".tsv")) container = "ts";
+    else if (lowerUrl.includes(".mp4") || lowerUrl.includes(".m4v") || /\bmp4\b/.test(text2)) container = "mp4";
+  }
+  let videoCodec = "unknown";
+  if (/\b(?:av1|av01)\b/i.test(text2)) videoCodec = "av1";
+  else if (/\b(?:hevc|h\.?265|x265|hvc1|hev1|10[\s-]?bit)\b/i.test(text2)) videoCodec = "hevc";
+  else if (/\b(?:vp9|vp09)\b/i.test(text2)) videoCodec = "vp9";
+  else if (/\b(?:h\.?264|x264|avc1?|avc)\b/i.test(text2)) videoCodec = "h264";
+  let audioCodec = "unknown";
+  if (/\b(?:dts(?:[-.\s]?(?:hd|ma|x))?)\b/i.test(text2)) audioCodec = "dts";
+  else if (/\b(?:e-?ac-?3|eac3|ddp|dd\+|dolby\s*digital\s*plus|atmos)\b/i.test(text2)) audioCodec = "eac3";
+  else if (/\b(?:ac-?3|ac3|dd5\.?1|dolby\s*digital)\b/i.test(text2)) audioCodec = "ac3";
+  else if (/\b(?:flac)\b/i.test(text2)) audioCodec = "flac";
+  else if (/\b(?:opus)\b/i.test(text2)) audioCodec = "opus";
+  else if (/\b(?:mp3)\b/i.test(text2)) audioCodec = "mp3";
+  else if (/\b(?:aac|mp4a)\b/i.test(text2)) audioCodec = "aac";
+  let resolutionHeight = 720;
+  if (/\b(?:2160p|4k|uhd)\b/i.test(text2)) resolutionHeight = 2160;
+  else if (/\b(?:1440p|2k|qhd)\b/i.test(text2)) resolutionHeight = 1440;
+  else if (/\b(?:1080p|full\s*hd|fhd)\b/i.test(text2)) resolutionHeight = 1080;
+  else if (/\b(?:720p|hd)\b/i.test(text2)) resolutionHeight = 720;
+  else if (/\b(?:480p|sd)\b/i.test(text2)) resolutionHeight = 480;
+  else if (/\b(?:360p)\b/i.test(text2)) resolutionHeight = 360;
+  return { protocol, container, videoCodec, audioCodec, resolutionHeight };
+}
+var LOW_END_FIRE_TV_MODELS, HIGH_END_FIRE_TV_MODELS, DeviceCapabilityDetector, deviceCapabilityDetector;
+var init_deviceCapabilityDetector = __esm({
+  "src/core/stream-engine/deviceCapabilityDetector.ts"() {
+    init_audioCodecService();
+    LOW_END_FIRE_TV_MODELS = /\b(?:aftt|aftm|aftss|afteu|afts|aftka|aftga)\b/i;
+    HIGH_END_FIRE_TV_MODELS = /\b(?:aftkm|aftkrt|aftr|afta)\b/i;
+    DeviceCapabilityDetector = class {
+      constructor() {
+        this.cachedProfile = null;
+        this.mediaCapEnriched = false;
+      }
+      resetCache() {
+        this.cachedProfile = null;
+        this.mediaCapEnriched = false;
+      }
+      detect(override) {
+        if (override) {
+          const base = this.detect();
+          const merged = {
+            ...base,
+            ...override,
+            videoCodecs: { ...base.videoCodecs, ...override.videoCodecs || {} },
+            audioCodecs: { ...base.audioCodecs, ...override.audioCodecs || {} },
+            containers: { ...base.containers, ...override.containers || {} },
+            network: { ...base.network, ...override.network || {} }
+          };
+          merged.profileKey = this.buildProfileKey(merged);
+          return merged;
+        }
+        if (this.cachedProfile && Date.now() - this.cachedProfile.detectedAt < 6e4) {
+          return this.cachedProfile;
+        }
+        if (typeof window === "undefined" || typeof navigator === "undefined") {
+          const serverProfile = {
+            browser: "other",
+            os: "other",
+            platform: "desktop",
+            hardwareTier: "high",
+            isTv: false,
+            isFireTv: false,
+            isMobile: false,
+            isHttpsOrigin: true,
+            hlsNative: false,
+            hlsMse: true,
+            dashMse: true,
+            mseSupported: true,
+            prefersHls: true,
+            maxSafeResolution: 2160,
+            memoryCapMb: 120,
+            videoCodecs: { h264: true, hevc: false, vp9: true, av1: true },
+            audioCodecs: { aac: true, opus: true, mp3: true, ac3: false, eac3: false, dts: false, flac: true },
+            containers: { mp4: true, webm: true, mkv: false, m3u8: true, mpd: true },
+            network: { effectiveType: "4g", downlinkMbps: 25, rttMs: 50, saveData: false, isSlow: false },
+            mediaCapabilitiesApiAvailable: false,
+            canPlayTypeApiAvailable: false,
+            profileKey: "desktop:high:h264:hls-mse",
+            detectedAt: Date.now()
+          };
+          this.cachedProfile = serverProfile;
+          return serverProfile;
+        }
+        const ua = navigator.userAgent || "";
+        const lowerUa = ua.toLowerCase();
+        const isIpadOs = navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1;
+        const isIos = /iphone|ipad|ipod/i.test(ua) || isIpadOs;
+        const isFireTv = /aft[a-z]{1,4}\b|amazon|fire\s*tv|silk/i.test(ua);
+        const isAndroidTv = !isFireTv && /android\s*tv|googletv|bravia|shield|mibox|chromecast/i.test(ua);
+        const isSmartTv = isFireTv || isAndroidTv || /tizen|webos|web0s|smart-?tv|viera|netcast|msx/i.test(ua) || typeof window.location !== "undefined" && (window.location.pathname.startsWith("/tv") || window.location.search.includes("tv=1"));
+        const isAndroidMobile = !isSmartTv && /android/i.test(ua);
+        const isMobile = !isSmartTv && (isIos || isAndroidMobile || /mobile/i.test(ua));
+        let platform = "desktop";
+        if (isFireTv) platform = "fire_tv";
+        else if (isAndroidTv) platform = "android_tv";
+        else if (isSmartTv) platform = "smart_tv";
+        else if (isIos) platform = "ios";
+        else if (isAndroidMobile) platform = "android_mobile";
+        let os = "other";
+        if (isFireTv) os = "fireos";
+        else if (isIos) os = "ios";
+        else if (/android/i.test(ua)) os = "android";
+        else if (/tizen/i.test(ua)) os = "tizen";
+        else if (/webos|web0s/i.test(ua)) os = "webos";
+        else if (/windows/i.test(ua)) os = "windows";
+        else if (/mac os x|macintosh/i.test(ua)) os = "macos";
+        else if (/linux/i.test(ua)) os = "linux";
+        let browser = "other";
+        if (/silk\//i.test(ua)) browser = "silk";
+        else if (/edg\//i.test(ua)) browser = "edge";
+        else if (/chrome|crios/i.test(ua)) browser = "chrome";
+        else if (/firefox|fxios/i.test(ua)) browser = "firefox";
+        else if (/safari/i.test(ua)) browser = "safari";
+        else if (/wv\)|webview/i.test(ua)) browser = "webview";
+        const deviceMemory = Number(navigator.deviceMemory || 0);
+        const cores = Number(navigator.hardwareConcurrency || 0);
+        let hardwareTier = "high";
+        if (isFireTv) {
+          if (LOW_END_FIRE_TV_MODELS.test(ua) || deviceMemory > 0 && deviceMemory <= 2) hardwareTier = "eco";
+          else if (HIGH_END_FIRE_TV_MODELS.test(ua) && deviceMemory >= 3) hardwareTier = "balanced";
+          else hardwareTier = "eco";
+        } else if (isSmartTv) {
+          hardwareTier = deviceMemory > 0 && deviceMemory <= 2 || cores > 0 && cores <= 4 ? "eco" : "balanced";
+        } else if (isMobile) {
+          hardwareTier = deviceMemory > 0 && deviceMemory <= 2 ? "eco" : "balanced";
+        } else if (deviceMemory > 0 && deviceMemory <= 2 || cores > 0 && cores <= 2) {
+          hardwareTier = "balanced";
+        }
+        let videoEl = null;
+        let canPlayTypeApiAvailable = false;
+        try {
+          if (typeof document !== "undefined") {
+            videoEl = document.createElement("video");
+            canPlayTypeApiAvailable = typeof videoEl?.canPlayType === "function";
+          }
+        } catch {
+          videoEl = null;
+        }
+        const probeCanPlay = (mime) => {
+          if (!videoEl || !canPlayTypeApiAvailable) return false;
+          try {
+            const res = videoEl.canPlayType(mime);
+            return res === "probably" || res === "maybe";
+          } catch {
+            return false;
+          }
+        };
+        const mseApi = typeof window !== "undefined" ? window.MediaSource || window.ManagedMediaSource : void 0;
+        const mseSupported = Boolean(mseApi && typeof mseApi.isTypeSupported === "function");
+        const probeMse = (mime) => {
+          if (!mseSupported) return false;
+          try {
+            return Boolean(mseApi.isTypeSupported(mime));
+          } catch {
+            return false;
+          }
+        };
+        const hlsNative = probeCanPlay("application/vnd.apple.mpegurl") || probeCanPlay("application/x-mpegURL");
+        const hlsMse = mseSupported && (probeMse('video/mp4; codecs="avc1.42E01E,mp4a.40.2"') || probeMse('video/mp2t; codecs="avc1.42E01E,mp4a.40.2"'));
+        const dashMse = mseSupported && probeMse('video/mp4; codecs="avc1.640028"');
+        const h264 = canPlayTypeApiAvailable ? probeCanPlay('video/mp4; codecs="avc1.42E01E"') || probeCanPlay('video/mp4; codecs="avc1.640028"') || probeMse('video/mp4; codecs="avc1.42E01E"') : true;
+        const hevc = canPlayTypeApiAvailable ? probeCanPlay('video/mp4; codecs="hvc1.1.6.L93.B0"') || probeCanPlay('video/mp4; codecs="hev1.1.6.L93.B0"') || probeMse('video/mp4; codecs="hvc1.1.6.L93.B0"') : isIos || isSmartTv;
+        const vp9 = canPlayTypeApiAvailable ? probeCanPlay('video/webm; codecs="vp9"') || probeCanPlay('video/mp4; codecs="vp09.00.10.08"') || probeMse('video/webm; codecs="vp9"') : !isIos;
+        const av1 = canPlayTypeApiAvailable ? probeCanPlay('video/mp4; codecs="av01.0.04M.08"') || probeMse('video/mp4; codecs="av01.0.04M.08"') : false;
+        const audioCaps = audioCodecService.getCapabilities();
+        const mp4Container = canPlayTypeApiAvailable ? probeCanPlay("video/mp4") : true;
+        const webmContainer = canPlayTypeApiAvailable ? probeCanPlay("video/webm") : !isIos;
+        const mkvContainer = canPlayTypeApiAvailable ? probeCanPlay("video/x-matroska") && !isIos && browser !== "safari" : false;
+        const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+        const effectiveType = String(conn?.effectiveType || "4g");
+        const downlinkMbps = typeof conn?.downlink === "number" && conn.downlink > 0 ? conn.downlink : 15;
+        const rttMs = typeof conn?.rtt === "number" && conn.rtt > 0 ? conn.rtt : 60;
+        const saveData = Boolean(conn?.saveData);
+        const isSlow = saveData || effectiveType === "slow-2g" || effectiveType === "2g" || effectiveType === "3g" || downlinkMbps < 3 || rttMs > 450;
+        const maxSafeResolution = hardwareTier === "eco" || isSlow ? isSlow && downlinkMbps < 1.5 ? 720 : 1080 : isMobile && !isIos ? 1080 : 2160;
+        const memoryCapMb = isFireTv ? hardwareTier === "eco" ? 20 : 32 : isSmartTv ? 36 : isMobile ? 48 : 96;
+        const mediaCapabilitiesApiAvailable = Boolean(
+          typeof navigator !== "undefined" && navigator.mediaCapabilities && typeof navigator.mediaCapabilities.decodingInfo === "function"
+        );
+        const profile = {
+          browser,
+          os,
+          platform,
+          hardwareTier,
+          isTv: isSmartTv,
+          isFireTv,
+          isMobile,
+          isHttpsOrigin: typeof window.location !== "undefined" ? window.location.protocol === "https:" : true,
+          hlsNative,
+          hlsMse,
+          dashMse,
+          mseSupported,
+          prefersHls: isSmartTv || isIos || isMobile || isSlow,
+          maxSafeResolution,
+          memoryCapMb,
+          videoCodecs: { h264, hevc, vp9, av1 },
+          audioCodecs: {
+            aac: audioCaps.aac,
+            opus: audioCaps.opus,
+            mp3: audioCaps.mp3,
+            ac3: audioCaps.ac3,
+            eac3: audioCaps.eac3,
+            dts: audioCaps.dts,
+            flac: audioCaps.flac
+          },
+          containers: {
+            mp4: mp4Container,
+            webm: webmContainer,
+            mkv: mkvContainer,
+            m3u8: hlsNative || hlsMse,
+            mpd: dashMse
+          },
+          network: {
+            effectiveType,
+            downlinkMbps,
+            rttMs,
+            saveData,
+            isSlow
+          },
+          mediaCapabilitiesApiAvailable,
+          canPlayTypeApiAvailable,
+          profileKey: "",
+          detectedAt: Date.now()
+        };
+        profile.profileKey = this.buildProfileKey(profile);
+        this.cachedProfile = profile;
+        if (mediaCapabilitiesApiAvailable && !this.mediaCapEnriched) {
+          this.enrichWithMediaCapabilities(profile).catch(() => {
+          });
+        }
+        return profile;
+      }
+      async enrichWithMediaCapabilities(profile) {
+        this.mediaCapEnriched = true;
+        const mc = navigator.mediaCapabilities;
+        if (!mc || typeof mc.decodingInfo !== "function") return;
+        const checks = [
+          { key: "hevc", contentType: 'video/mp4; codecs="hvc1.1.6.L93.B0"' },
+          { key: "vp9", contentType: 'video/webm; codecs="vp09.00.10.08"' },
+          { key: "av1", contentType: 'video/mp4; codecs="av01.0.04M.08"' }
+        ];
+        for (const check of checks) {
+          try {
+            const res = await mc.decodingInfo({
+              type: "media-source",
+              video: {
+                contentType: check.contentType,
+                width: 1920,
+                height: 1080,
+                bitrate: 4e6,
+                framerate: 30
+              }
+            });
+            if (typeof res?.supported === "boolean") {
+              profile.videoCodecs[check.key] = Boolean(res.supported && res.smooth !== false);
+            }
+          } catch {
+          }
+        }
+        profile.profileKey = this.buildProfileKey(profile);
+      }
+      buildProfileKey(p) {
+        const hlsMode = p.hlsMse ? "hls-mse" : p.hlsNative ? "hls-native" : "no-hls";
+        const vTag = p.videoCodecs.hevc ? "hevc" : "h264";
+        const aTag = p.audioCodecs.eac3 ? "eac3" : "aac";
+        return `${p.platform}:${p.hardwareTier}:${vTag}:${aTag}:${hlsMode}`;
+      }
+      /**
+       * Avalia compatibilidade técnica real de um stream frente ao perfil do dispositivo atual.
+       */
+      assessCompatibility(stream, profileOverride) {
+        const profile = profileOverride || this.detect();
+        const meta = parseStreamTechnicalMetadata(stream);
+        const reasons = [];
+        if (meta.protocol === "torrent") {
+          return {
+            compatible: false,
+            failureCategory: "TORRENT_NO_ENGINE",
+            reasons: ["Stream torrent/P2P requer motor local indispon\xEDvel"],
+            ...meta,
+            requiresMse: false
+          };
+        }
+        if (meta.protocol === "embed") {
+          return {
+            compatible: false,
+            failureCategory: "MIME_INVALID",
+            reasons: ["Embed/p\xE1gina web externa n\xE3o \xE9 stream direto reproduz\xEDvel"],
+            ...meta,
+            requiresMse: false
+          };
+        }
+        const url = String(stream.url || "").trim();
+        if (!url || !/^https?:\/\//i.test(url) && !url.startsWith("/")) {
+          return {
+            compatible: false,
+            failureCategory: "ORIGIN_UNAVAILABLE",
+            reasons: ["URL de stream ausente ou protocolo n\xE3o suportado"],
+            ...meta,
+            requiresMse: false
+          };
+        }
+        if (profile.isHttpsOrigin && url.toLowerCase().startsWith("http://")) {
+          return {
+            compatible: false,
+            failureCategory: "SECURITY_BLOCKED",
+            reasons: ["Conte\xFAdo misto (HTTP em origem HTTPS) bloqueado pelo navegador"],
+            ...meta,
+            requiresMse: false
+          };
+        }
+        if (meta.protocol === "hls" && !profile.containers.m3u8) {
+          return {
+            compatible: false,
+            failureCategory: "CODEC_INCOMPATIBLE",
+            reasons: ["Dispositivo n\xE3o suporta HLS nativo nem via MSE"],
+            ...meta,
+            requiresMse: true
+          };
+        }
+        if (meta.protocol === "dash" && !profile.containers.mpd) {
+          return {
+            compatible: false,
+            failureCategory: "CODEC_INCOMPATIBLE",
+            reasons: ["Dispositivo n\xE3o suporta MPEG-DASH via MSE"],
+            ...meta,
+            requiresMse: true
+          };
+        }
+        if (meta.container === "mkv" && !profile.containers.mkv) {
+          return {
+            compatible: false,
+            failureCategory: "CODEC_INCOMPATIBLE",
+            reasons: ["Cont\xEAiner MKV n\xE3o suportado nativamente neste dispositivo"],
+            ...meta,
+            requiresMse: false
+          };
+        }
+        if (meta.videoCodec === "hevc" && !profile.videoCodecs.hevc) {
+          return {
+            compatible: false,
+            failureCategory: "CODEC_INCOMPATIBLE",
+            reasons: ["Codec de v\xEDdeo HEVC/H.265 n\xE3o suportado pelo dispositivo atual"],
+            ...meta,
+            requiresMse: meta.protocol === "hls" || meta.protocol === "dash"
+          };
+        }
+        if (meta.videoCodec === "av1" && !profile.videoCodecs.av1) {
+          return {
+            compatible: false,
+            failureCategory: "CODEC_INCOMPATIBLE",
+            reasons: ["Codec de v\xEDdeo AV1 n\xE3o suportado pelo dispositivo atual"],
+            ...meta,
+            requiresMse: meta.protocol === "hls" || meta.protocol === "dash"
+          };
+        }
+        if (meta.videoCodec === "vp9" && !profile.videoCodecs.vp9) {
+          return {
+            compatible: false,
+            failureCategory: "CODEC_INCOMPATIBLE",
+            reasons: ["Codec de v\xEDdeo VP9 n\xE3o suportado pelo dispositivo atual"],
+            ...meta,
+            requiresMse: meta.protocol === "hls" || meta.protocol === "dash"
+          };
+        }
+        const combinedLower = `${stream.name || ""} ${stream.title || ""} ${stream.description || ""}`.toLowerCase();
+        const hasUniversalAudioFallback = /\b(?:aac|mp3|opus)\b/i.test(combinedLower);
+        if (!hasUniversalAudioFallback) {
+          if (meta.audioCodec === "dts" && !profile.audioCodecs.dts) {
+            return {
+              compatible: false,
+              failureCategory: "CODEC_INCOMPATIBLE",
+              reasons: ["\xC1udio DTS incompat\xEDvel sem faixa AAC alternativa"],
+              ...meta,
+              requiresMse: meta.protocol === "hls" || meta.protocol === "dash"
+            };
+          }
+          if (meta.audioCodec === "eac3" && !profile.audioCodecs.eac3 && meta.protocol !== "hls") {
+            return {
+              compatible: false,
+              failureCategory: "CODEC_INCOMPATIBLE",
+              reasons: ["\xC1udio E-AC-3/DD+ em MP4 direto incompat\xEDvel com o navegador atual"],
+              ...meta,
+              requiresMse: false
+            };
+          }
+          if (meta.audioCodec === "ac3" && !profile.audioCodecs.ac3 && meta.protocol !== "hls") {
+            return {
+              compatible: false,
+              failureCategory: "CODEC_INCOMPATIBLE",
+              reasons: ["\xC1udio AC-3 em MP4 direto incompat\xEDvel com o navegador atual"],
+              ...meta,
+              requiresMse: false
+            };
+          }
+        }
+        reasons.push(`Compat\xEDvel (${meta.protocol}/${meta.container}, ${meta.videoCodec}/${meta.audioCodec}, ${meta.resolutionHeight}p)`);
+        return {
+          compatible: true,
+          reasons,
+          ...meta,
+          requiresMse: meta.protocol === "hls" ? !profile.hlsNative : meta.protocol === "dash"
+        };
+      }
+    };
+    deviceCapabilityDetector = new DeviceCapabilityDetector();
+  }
+});
+
+// src/core/stream-engine/sourceQualityMemory.ts
+function sanitizeDimensionToken(v) {
+  return String(v || "unknown").toLowerCase().replace(/https?:\/\/\S+/g, "redacted").replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, "redacted").replace(/(?:token|sig|signature|auth|apikey|api_key|cookie|session|jwt|secret|password|bearer)=?[^|&;\s]*/gi, "redacted").replace(/[^a-z0-9:_-]/g, "_").slice(0, 64);
+}
+function buildMemoryKey(dim) {
+  return [
+    sanitizeDimensionToken(dim.providerId),
+    sanitizeDimensionToken(dim.deviceProfileKey),
+    sanitizeDimensionToken(dim.mediaFormat),
+    sanitizeDimensionToken(dim.protocol),
+    sanitizeDimensionToken(dim.compatProfile)
+  ].join("|");
+}
+var STORAGE_KEY, MAX_RECORDS, RECORD_TTL_MS, HALF_LIFE_MS, RECENT_FAILURE_WINDOW_MS, SourceQualityMemory, sourceQualityMemory;
+var init_sourceQualityMemory = __esm({
+  "src/core/stream-engine/sourceQualityMemory.ts"() {
+    STORAGE_KEY = "zapitv_smart_source_memory_v1";
+    MAX_RECORDS = 300;
+    RECORD_TTL_MS = 14 * 24 * 60 * 60 * 1e3;
+    HALF_LIFE_MS = 7 * 24 * 60 * 60 * 1e3;
+    RECENT_FAILURE_WINDOW_MS = 24 * 60 * 60 * 1e3;
+    SourceQualityMemory = class {
+      constructor() {
+        this.records = /* @__PURE__ */ new Map();
+        this.loaded = false;
+      }
+      ensureLoaded() {
+        if (this.loaded) return;
+        this.loaded = true;
+        if (typeof window === "undefined" || !window.localStorage) return;
+        try {
+          const raw = window.localStorage.getItem(STORAGE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return;
+          const now = Date.now();
+          for (const rec of parsed) {
+            if (!rec || typeof rec.key !== "string" || typeof rec.providerId !== "string") continue;
+            if (now - Number(rec.lastVerifiedAt || 0) > RECORD_TTL_MS) continue;
+            const combinedFields = `${rec.key} ${rec.providerId} ${rec.deviceProfileKey || ""} ${rec.compatProfile || ""}`;
+            if (/https?:\/\/|token=|sig=|cookie=|bearer\s|@/i.test(combinedFields)) continue;
+            this.records.set(rec.key, rec);
+          }
+        } catch {
+        }
+      }
+      persist() {
+        if (typeof window === "undefined" || !window.localStorage) return;
+        try {
+          const now = Date.now();
+          const pruned = Array.from(this.records.values()).filter((r) => now - r.lastVerifiedAt <= RECORD_TTL_MS).sort((a, b) => b.lastVerifiedAt - a.lastVerifiedAt).slice(0, MAX_RECORDS);
+          this.records.clear();
+          for (const r of pruned) this.records.set(r.key, r);
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(pruned));
+        } catch {
+        }
+      }
+      getOrCreate(dim, now) {
+        this.ensureLoaded();
+        const key = buildMemoryKey(dim);
+        const existing = this.records.get(key);
+        if (existing && now - existing.lastVerifiedAt <= RECORD_TTL_MS) {
+          return existing;
+        }
+        const fresh = {
+          key,
+          providerId: sanitizeDimensionToken(dim.providerId),
+          deviceProfileKey: sanitizeDimensionToken(dim.deviceProfileKey),
+          mediaFormat: dim.mediaFormat,
+          protocol: dim.protocol,
+          compatProfile: sanitizeDimensionToken(dim.compatProfile),
+          attempts: 0,
+          confirmedPlaybacks: 0,
+          stablePlaybacks: 0,
+          startupFailures: 0,
+          midPlaybackFailures: 0,
+          avgTtffMs: 0,
+          totalBufferingMs: 0,
+          totalWatchMs: 0,
+          bufferingRate: 0,
+          observedCompatible: true,
+          failureCategories: {},
+          consecutiveFailures: 0,
+          lastVerifiedAt: now
+        };
+        this.records.set(key, fresh);
+        return fresh;
+      }
+      recordAttempt(dim, now = Date.now()) {
+        const rec = this.getOrCreate(dim, now);
+        rec.attempts += 1;
+        rec.lastVerifiedAt = now;
+        this.persist();
+      }
+      recordPlaybackConfirmed(dim, metrics, now = Date.now()) {
+        const rec = this.getOrCreate(dim, now);
+        rec.attempts = Math.max(rec.attempts, rec.confirmedPlaybacks + rec.startupFailures + 1);
+        rec.confirmedPlaybacks += 1;
+        if (metrics.isStable) rec.stablePlaybacks += 1;
+        rec.observedCompatible = true;
+        rec.consecutiveFailures = 0;
+        rec.lastSuccessAt = now;
+        rec.lastVerifiedAt = now;
+        if (typeof metrics.ttffMs === "number" && metrics.ttffMs > 0 && metrics.ttffMs < 6e4) {
+          rec.avgTtffMs = rec.avgTtffMs > 0 ? Math.round(rec.avgTtffMs * 0.7 + metrics.ttffMs * 0.3) : Math.round(metrics.ttffMs);
+        }
+        if (typeof metrics.watchDurationMs === "number" && metrics.watchDurationMs > 0) {
+          rec.totalWatchMs += metrics.watchDurationMs;
+          rec.totalBufferingMs += Math.max(0, metrics.bufferingMs || 0);
+          rec.bufferingRate = rec.totalWatchMs > 0 ? Number(Math.min(1, rec.totalBufferingMs / rec.totalWatchMs).toFixed(4)) : 0;
+        }
+        this.persist();
+      }
+      recordFailure(dim, input, now = Date.now()) {
+        if (input.category === "USER_CANCELLED") return;
+        const rec = this.getOrCreate(dim, now);
+        rec.attempts = Math.max(rec.attempts, rec.confirmedPlaybacks + rec.startupFailures + 1);
+        if (input.phase === "startup") rec.startupFailures += 1;
+        else rec.midPlaybackFailures += 1;
+        if (input.category === "CODEC_INCOMPATIBLE" || input.category === "TORRENT_NO_ENGINE") {
+          rec.observedCompatible = false;
+        }
+        rec.failureCategories[input.category] = (rec.failureCategories[input.category] || 0) + 1;
+        rec.consecutiveFailures += 1;
+        rec.lastFailureAt = now;
+        rec.lastVerifiedAt = now;
+        if (typeof input.watchDurationMs === "number" && input.watchDurationMs > 0) {
+          rec.totalWatchMs += input.watchDurationMs;
+        }
+        if (typeof input.bufferingMs === "number" && input.bufferingMs > 0) {
+          rec.totalBufferingMs += input.bufferingMs;
+          rec.bufferingRate = rec.totalWatchMs > 0 ? Number(Math.min(1, rec.totalBufferingMs / rec.totalWatchMs).toFixed(4)) : rec.bufferingRate;
+        }
+        this.persist();
+      }
+      getRecord(dim, now = Date.now()) {
+        this.ensureLoaded();
+        const rec = this.records.get(buildMemoryKey(dim));
+        if (!rec) return void 0;
+        if (now - rec.lastVerifiedAt > RECORD_TTL_MS) {
+          this.records.delete(rec.key);
+          return void 0;
+        }
+        return rec;
+      }
+      /**
+       * Calcula pontuação estatística determinística (-12000 a +12000) com:
+       * - Taxa de sucesso suavizada (Laplace prior)
+       * - Decaimento temporal exponencial (meia-vida 7 dias — fonte antiga não domina hoje)
+       * - Bônus por TTFF rápido e estabilidade
+       * - Penalidade decrescente para falhas temporárias recentes (permite recuperação)
+       */
+      computeQualityScore(dim, now = Date.now()) {
+        const rec = this.getRecord(dim, now);
+        if (!rec || rec.attempts === 0) {
+          return {
+            score: 0,
+            sampleSize: 0,
+            successRate: 0.5,
+            freshnessWeight: 0,
+            reason: "Sem hist\xF3rico observado para este perfil de dispositivo"
+          };
+        }
+        const ageMs = Math.max(0, now - rec.lastVerifiedAt);
+        const freshnessWeight = Math.exp(-ageMs * Math.LN2 / HALF_LIFE_MS);
+        const effectiveFailures = rec.startupFailures + rec.midPlaybackFailures * 0.7;
+        const totalObservations = rec.confirmedPlaybacks + effectiveFailures;
+        const successRate = (rec.confirmedPlaybacks + 1) / (totalObservations + 2);
+        const volumeConfidence = Math.min(1, Math.log2(totalObservations + 1) / 3);
+        let score = (successRate - 0.5) * 12e3 * freshnessWeight * volumeConfidence;
+        if (rec.confirmedPlaybacks > 0 && rec.avgTtffMs > 0) {
+          if (rec.avgTtffMs <= 1200) score += 2500 * freshnessWeight;
+          else if (rec.avgTtffMs <= 2500) score += 1200 * freshnessWeight;
+          else if (rec.avgTtffMs >= 6e3) score -= 2e3 * freshnessWeight;
+        }
+        if (rec.stablePlaybacks > 0) {
+          const stabilityRatio = Math.min(1, rec.stablePlaybacks / Math.max(1, rec.confirmedPlaybacks));
+          score += 1800 * stabilityRatio * freshnessWeight;
+        }
+        if (rec.bufferingRate > 0.15) {
+          score -= Math.min(4e3, rec.bufferingRate * 1e4) * freshnessWeight;
+        }
+        if (rec.consecutiveFailures > 0 && rec.lastFailureAt) {
+          const sinceFailMs = Math.max(0, now - rec.lastFailureAt);
+          if (sinceFailMs < RECENT_FAILURE_WINDOW_MS) {
+            const recoveryFactor = 1 - sinceFailMs / RECENT_FAILURE_WINDOW_MS;
+            score -= Math.min(5500, rec.consecutiveFailures * 1800) * recoveryFactor;
+          }
+        }
+        if (!rec.observedCompatible) {
+          score -= 4e3 * freshnessWeight;
+        }
+        const clamped = Math.round(Math.max(-12e3, Math.min(12e3, score)));
+        return {
+          score: clamped,
+          sampleSize: rec.attempts,
+          successRate: Number(successRate.toFixed(3)),
+          freshnessWeight: Number(freshnessWeight.toFixed(3)),
+          reason: `Hist\xF3rico real (${rec.confirmedPlaybacks}/${rec.attempts} conf., TTFF ${rec.avgTtffMs || "-"}ms, buf ${(rec.bufferingRate * 100).toFixed(1)}%)`
+        };
+      }
+      getProviderAggregateForDevice(providerId, deviceProfileKey, now = Date.now()) {
+        this.ensureLoaded();
+        let attempts = 0;
+        let confirmed = 0;
+        let ttffWeighted = 0;
+        let ttffSamples = 0;
+        let totalBuf = 0;
+        let totalWatch = 0;
+        let scoreSum = 0;
+        let scoreCount = 0;
+        for (const rec of this.records.values()) {
+          if (rec.providerId !== providerId) continue;
+          if (deviceProfileKey && rec.deviceProfileKey !== deviceProfileKey) continue;
+          if (now - rec.lastVerifiedAt > RECORD_TTL_MS) continue;
+          attempts += rec.attempts;
+          confirmed += rec.confirmedPlaybacks;
+          if (rec.avgTtffMs > 0 && rec.confirmedPlaybacks > 0) {
+            ttffWeighted += rec.avgTtffMs * rec.confirmedPlaybacks;
+            ttffSamples += rec.confirmedPlaybacks;
+          }
+          totalBuf += rec.totalBufferingMs;
+          totalWatch += rec.totalWatchMs;
+          scoreSum += this.computeQualityScore(rec, now).score;
+          scoreCount += 1;
+        }
+        return {
+          attempts,
+          confirmedPlaybacks: confirmed,
+          avgTtffMs: ttffSamples > 0 ? Math.round(ttffWeighted / ttffSamples) : 0,
+          bufferingRate: totalWatch > 0 ? Number(Math.min(1, totalBuf / totalWatch).toFixed(4)) : 0,
+          score: scoreCount > 0 ? Math.round(scoreSum / scoreCount) : 0
+        };
+      }
+      getAllRecords() {
+        this.ensureLoaded();
+        const now = Date.now();
+        return Array.from(this.records.values()).filter((r) => now - r.lastVerifiedAt <= RECORD_TTL_MS);
+      }
+      clearAllForTest() {
+        this.records.clear();
+        this.loaded = true;
+        if (typeof window !== "undefined" && window.localStorage) {
+          try {
+            window.localStorage.removeItem(STORAGE_KEY);
+          } catch {
+          }
+        }
+      }
+    };
+    sourceQualityMemory = new SourceQualityMemory();
+  }
+});
+
 // src/core/playback/PlaybackOptimizerService.ts
 var PlaybackOptimizerService, playbackOptimizerService;
 var init_PlaybackOptimizerService = __esm({
   "src/core/playback/PlaybackOptimizerService.ts"() {
+    init_deviceCapabilityDetector();
+    init_sourceQualityMemory();
     PlaybackOptimizerService = class _PlaybackOptimizerService {
       constructor() {
         // Histórico de desempenho e latência dos provedores de fontes
@@ -13104,6 +13851,14 @@ var init_PlaybackOptimizerService = __esm({
             if (devStats.avgTtffMs < 1200) score += 3e3;
           }
         }
+        try {
+          const cap = deviceCapabilityDetector.detect();
+          const memAgg = sourceQualityMemory.getProviderAggregateForDevice(providerId, cap.profileKey);
+          if (memAgg.attempts > 0) {
+            score += Math.round(Math.max(-4e3, Math.min(4e3, memAgg.score * 0.35)));
+          }
+        } catch {
+        }
         return score;
       }
       getProviderStats(providerId) {
@@ -13421,31 +14176,23 @@ function getDevicePlaybackProfile() {
       isHttpsOrigin: false
     };
   }
-  const ua = (navigator.userAgent || "").toLowerCase();
-  const isHttpsOrigin = window.location.protocol === "https:";
-  const isFireTv = ua.includes("aft") || ua.includes("firetv") || ua.includes("silk") || ua.includes("amazonwebappplatform");
-  const isTizen = ua.includes("tizen") || ua.includes("smart-tv");
-  const isWebOs = ua.includes("webos") || ua.includes("netcast");
-  const isMobile = /android|iphone|ipad|ipod|windows phone/i.test(ua) && !isFireTv && !isTizen && !isWebOs;
-  const isSafari = /^((?!chrome|android).)*safari/i.test(ua) && !isMobile;
+  const cap = deviceCapabilityDetector.detect();
   let platform = "generic_web";
-  if (isFireTv) platform = "firetv";
-  else if (isTizen) platform = "smart_tv_tizen";
-  else if (isWebOs) platform = "smart_tv_webos";
-  else if (isMobile) platform = "android_mobile";
-  else if (isSafari) platform = "desktop_safari";
+  if (cap.platform === "fire_tv") platform = "firetv";
+  else if (cap.os === "tizen") platform = "smart_tv_tizen";
+  else if (cap.os === "webos") platform = "smart_tv_webos";
+  else if (cap.platform === "ios") platform = "ios_safari";
+  else if (cap.platform === "android_mobile") platform = "android_mobile";
+  else if (cap.browser === "safari") platform = "desktop_safari";
   else platform = "desktop_chrome";
-  const isTv = isFireTv || isTizen || isWebOs || window.location.pathname.startsWith("/tv") || window.location.search.includes("tv=1");
   return {
     platform,
-    isTv,
-    isMobile,
-    prefersHlsOverMp4: isTv || isMobile,
-    supportsHevc: isTv && !ua.includes("aftm"),
-    // Fire TV Stick Lite / modelos antigos podem ter limitação
-    supportsEac3: isTv,
-    // Smart TVs geralmente possuem passthrough HDMI ARC
-    isHttpsOrigin
+    isTv: cap.isTv,
+    isMobile: cap.isMobile,
+    prefersHlsOverMp4: cap.prefersHls,
+    supportsHevc: cap.videoCodecs.hevc,
+    supportsEac3: cap.audioCodecs.eac3,
+    isHttpsOrigin: cap.isHttpsOrigin
   };
 }
 function normalizeSourceUrlKey(url) {
@@ -13517,6 +14264,7 @@ var PROBLEMATIC_COOLDOWN_MS, problematicSources;
 var init_sourceReadiness = __esm({
   "src/core/providers/sourceReadiness.ts"() {
     init_mediaLoadingTracker();
+    init_deviceCapabilityDetector();
     PROBLEMATIC_COOLDOWN_MS = 15 * 60 * 1e3;
     problematicSources = /* @__PURE__ */ new Map();
   }
@@ -13565,6 +14313,712 @@ var init_sourceMemory = __esm({
     init_sourceReadiness();
     clean = (value) => (value || "").replace(/https?:\/\/\S+/gi, "").replace(/(?:token|key|auth|signature|expires)\s*[:=]\s*\S+/gi, "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 110);
     memoryCache = /* @__PURE__ */ new Map();
+  }
+});
+
+// src/core/stream-engine/sourceStateMachine.ts
+function classifyFailureCategory(input) {
+  const msg = String(input.message || "").toLowerCase();
+  const errName = String(input.errorName || "").toLowerCase();
+  const status = input.httpStatus;
+  const retryCount = input.retryCount ?? 0;
+  if (input.isUserAborted || errName === "aborterror" && /cancel|user|replaced|obsolet/i.test(msg)) {
+    return {
+      category: "USER_CANCELLED",
+      targetState: "INCONCLUSIVE",
+      directive: "cancel",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Reprodu\xE7\xE3o cancelada."
+    };
+  }
+  if (input.isEpisodeMismatch || /temporada.*diverg|epis[oó]dio.*diverg|wrong episode|episode mismatch/i.test(msg)) {
+    return {
+      category: "EPISODE_MISMATCH",
+      targetState: "REJECTED",
+      directive: "reject_permanent",
+      retryable: false,
+      quarantineSource: true,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Fonte incompat\xEDvel com o epis\xF3dio selecionado foi descartada."
+    };
+  }
+  if (input.isIdentityMismatch || /identidade|t[ií]tulo.*diverg|obra.*diferente|identity mismatch/i.test(msg)) {
+    return {
+      category: "IDENTITY_MISMATCH",
+      targetState: "REJECTED",
+      directive: "reject_permanent",
+      retryable: false,
+      quarantineSource: true,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Fonte de outra obra foi bloqueada por seguran\xE7a."
+    };
+  }
+  if (input.isSecurityBlocked || /ssrf|quarentena|parked|estacionad|privad|loopback|adult|malicious|propaganda/i.test(msg)) {
+    return {
+      category: "SECURITY_BLOCKED",
+      targetState: "REJECTED",
+      directive: "reject_permanent",
+      retryable: false,
+      quarantineSource: true,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Fonte bloqueada pelas pol\xEDticas de seguran\xE7a."
+    };
+  }
+  if (input.isUnsafeRedirect || /unsafe redirect|redirecionamento inseguro|private ip redirect/i.test(msg)) {
+    return {
+      category: "UNSAFE_REDIRECT",
+      targetState: "REJECTED",
+      directive: "reject_permanent",
+      retryable: false,
+      quarantineSource: true,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Redirecionamento inseguro bloqueado."
+    };
+  }
+  if (input.isTorrentNoEngine || /torrent|infohash|magnet:|11470|stremio engine/i.test(msg)) {
+    return {
+      category: "TORRENT_NO_ENGINE",
+      targetState: "INCOMPATIBLE",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Fonte P2P requer motor local indispon\xEDvel neste dispositivo."
+    };
+  }
+  if (input.isMetadataOnly || /metadata_only|somente metadados|no stream resource/i.test(msg)) {
+    return {
+      category: "METADATA_ONLY",
+      targetState: "INCOMPATIBLE",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Provedor fornece apenas metadados ou legendas."
+    };
+  }
+  if (input.isCodecIncompatible || input.mediaErrorCode === 3 || input.mediaErrorCode === 4 || /codec|media_err_decode|media_err_src_not_supported|format error|unsupported.*format|hevc|ac-?3|eac-?3|dts|mkv/i.test(msg)) {
+    return {
+      category: "CODEC_INCOMPATIBLE",
+      targetState: "INCOMPATIBLE",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Formato ou codec incompat\xEDvel com este dispositivo."
+    };
+  }
+  if (input.isHtmlOn200 || /text\/html|p[aá]gina html|mime.*inv[aá]lid|invalid mime|not extm3u|invalid manifest/i.test(msg)) {
+    return {
+      category: "MIME_INVALID",
+      targetState: "REJECTED",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: true,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "O servidor retornou uma p\xE1gina inv\xE1lida em vez de v\xEDdeo."
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      category: "HTTP_AUTH",
+      targetState: "REJECTED",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: `Acesso negado pela origem do v\xEDdeo (HTTP ${status}).`
+    };
+  }
+  if (status === 404 || status === 410) {
+    return {
+      category: "HTTP_NOT_FOUND",
+      targetState: "UNAVAILABLE",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: `Fonte n\xE3o encontrada na origem (HTTP ${status}).`
+    };
+  }
+  if (status === 415) {
+    return {
+      category: "HTTP_UNSUPPORTED_MEDIA",
+      targetState: "INCOMPATIBLE",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Tipo de m\xEDdia n\xE3o suportado pela origem (HTTP 415)."
+    };
+  }
+  if (status === 429 || /rate.?limit|too many requests|429/i.test(msg)) {
+    return {
+      category: "HTTP_RATE_LIMITED",
+      targetState: "TEMPORARILY_FAILED",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: true,
+      userMessage: "Provedor temporariamente limitado por taxa de requisi\xE7\xF5es (HTTP 429)."
+    };
+  }
+  if (status && status >= 500 || /502|503|504|bad gateway|service unavailable/i.test(msg)) {
+    return {
+      category: "HTTP_SERVER_ERROR",
+      targetState: "TEMPORARILY_FAILED",
+      directive: retryCount < 1 ? "retry_same" : "switch_source",
+      retryable: retryCount < 1,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: true,
+      userMessage: `Servidor de origem inst\xE1vel (HTTP ${status || "5xx"}).`
+    };
+  }
+  if (/enotfound|err_name_not_resolved|dns/i.test(msg)) {
+    return {
+      category: "DNS_FAILURE",
+      targetState: "TEMPORARILY_FAILED",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: true,
+      userMessage: "N\xE3o foi poss\xEDvel resolver o endere\xE7o da fonte (DNS)."
+    };
+  }
+  if (/cors|access-control-allow-origin|cross-origin/i.test(msg)) {
+    return {
+      category: "CORS_BLOCKED",
+      targetState: "INCOMPATIBLE",
+      directive: "switch_source",
+      retryable: false,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "A origem bloqueou acesso direto do navegador (CORS)."
+    };
+  }
+  if (errName === "aborterror" || errName === "timeouterror" || /timeout|timed out|tempo limite|expir/i.test(msg)) {
+    return {
+      category: "TIMEOUT",
+      targetState: "TEMPORARILY_FAILED",
+      directive: retryCount < 1 ? "retry_same" : "switch_source",
+      retryable: retryCount < 1,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: true,
+      userMessage: "Tempo limite excedido ao conectar com a fonte."
+    };
+  }
+  if (input.isBufferingPersistent || /buffering|stall|travamento|congel/i.test(msg)) {
+    return {
+      category: "BUFFERING_EXCESSIVE",
+      targetState: "TEMPORARILY_FAILED",
+      directive: input.isBufferingPersistent || retryCount >= 1 ? "switch_source" : "recover_media",
+      retryable: !input.isBufferingPersistent && retryCount < 1,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: false,
+      userMessage: "Travamentos excessivos detectados; buscando fonte mais est\xE1vel."
+    };
+  }
+  if (input.mediaErrorCode === 2 || /network|failed to fetch|econnrefused|econnreset|offline|rede/i.test(msg)) {
+    return {
+      category: "TRANSIENT_NETWORK",
+      targetState: "TEMPORARILY_FAILED",
+      directive: retryCount < 1 ? "retry_same" : "switch_source",
+      retryable: retryCount < 1,
+      quarantineSource: false,
+      countsAgainstCircuitBreaker: true,
+      userMessage: "Falha tempor\xE1ria de conex\xE3o com a origem do v\xEDdeo."
+    };
+  }
+  return {
+    category: "UNKNOWN",
+    targetState: "TEMPORARILY_FAILED",
+    directive: "switch_source",
+    retryable: false,
+    quarantineSource: false,
+    countsAgainstCircuitBreaker: false,
+    userMessage: "Falha inesperada na reprodu\xE7\xE3o desta fonte."
+  };
+}
+var init_sourceStateMachine = __esm({
+  "src/core/stream-engine/sourceStateMachine.ts"() {
+  }
+});
+
+// src/core/stream-engine/providerScheduler.ts
+function parseRetryAfterMs(headerValue, now = Date.now()) {
+  if (headerValue === void 0 || headerValue === null) return void 0;
+  const raw = String(headerValue).trim();
+  if (!raw) return void 0;
+  if (/^\d+$/.test(raw)) {
+    const sec = parseInt(raw, 10);
+    if (sec >= 0) {
+      return Math.min(MAX_RETRY_AFTER_MS, Math.max(1e3, sec * 1e3));
+    }
+  }
+  const parsedDate = Date.parse(raw);
+  if (!Number.isNaN(parsedDate)) {
+    const delta = parsedDate - now;
+    if (delta > 0) {
+      return Math.min(MAX_RETRY_AFTER_MS, Math.max(1e3, delta));
+    }
+  }
+  return void 0;
+}
+function computeBackoffWithJitterMs(attempt, baseMs = 250, maxMs = 2500) {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt - 1)));
+  const jitter = Math.floor(Math.random() * Math.max(50, Math.round(exp * 0.35)));
+  return Math.min(maxMs, exp + jitter);
+}
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+var FAILURE_THRESHOLD, BASE_COOLDOWN_MS, MAX_COOLDOWN_MS, DEFAULT_429_COOLDOWN_MS, MAX_RETRY_AFTER_MS, ProviderScheduler, providerScheduler;
+var init_providerScheduler = __esm({
+  "src/core/stream-engine/providerScheduler.ts"() {
+    init_sourceStateMachine();
+    init_sourceQualityMemory();
+    FAILURE_THRESHOLD = 3;
+    BASE_COOLDOWN_MS = 3e4;
+    MAX_COOLDOWN_MS = 5 * 6e4;
+    DEFAULT_429_COOLDOWN_MS = 45e3;
+    MAX_RETRY_AFTER_MS = 5 * 6e4;
+    ProviderScheduler = class {
+      constructor() {
+        this.circuits = /* @__PURE__ */ new Map();
+      }
+      getOrCreateCircuit(providerId) {
+        let entry = this.circuits.get(providerId);
+        if (!entry) {
+          entry = {
+            state: "CLOSED",
+            failureCount: 0,
+            consecutiveTrips: 0,
+            openUntil: 0,
+            rateLimitedUntil: 0,
+            halfOpenProbeInFlight: false,
+            lastUpdatedAt: Date.now()
+          };
+          this.circuits.set(providerId, entry);
+        }
+        return entry;
+      }
+      /**
+       * Avalia se um provedor pode ser consultado agora, aplicando recuperação automática `OPEN -> HALF_OPEN`.
+       */
+      checkGate(providerId, now = Date.now()) {
+        const entry = this.getOrCreateCircuit(providerId);
+        if (entry.rateLimitedUntil > now) {
+          return {
+            allowed: false,
+            reason: "rate_limited",
+            state: entry.state,
+            retryAfterMs: entry.rateLimitedUntil - now
+          };
+        }
+        if (entry.state === "OPEN") {
+          if (now >= entry.openUntil) {
+            entry.state = "HALF_OPEN";
+            entry.halfOpenProbeInFlight = false;
+            entry.lastUpdatedAt = now;
+          } else {
+            return {
+              allowed: false,
+              reason: "circuit_open",
+              state: "OPEN",
+              retryAfterMs: entry.openUntil - now
+            };
+          }
+        }
+        if (entry.state === "HALF_OPEN") {
+          if (entry.halfOpenProbeInFlight) {
+            return {
+              allowed: false,
+              reason: "circuit_open",
+              state: "HALF_OPEN",
+              retryAfterMs: 3e3
+            };
+          }
+          entry.halfOpenProbeInFlight = true;
+          return { allowed: true, state: "HALF_OPEN" };
+        }
+        return { allowed: true, state: "CLOSED" };
+      }
+      releaseHalfOpenProbe(providerId) {
+        const entry = this.circuits.get(providerId);
+        if (entry && entry.state === "HALF_OPEN") {
+          entry.halfOpenProbeInFlight = false;
+          entry.lastUpdatedAt = Date.now();
+        }
+      }
+      recordSuccess(providerId, now = Date.now()) {
+        const entry = this.getOrCreateCircuit(providerId);
+        entry.state = "CLOSED";
+        entry.failureCount = 0;
+        entry.consecutiveTrips = 0;
+        entry.openUntil = 0;
+        entry.rateLimitedUntil = 0;
+        entry.halfOpenProbeInFlight = false;
+        entry.lastErrorCategory = void 0;
+        entry.lastErrorMessage = void 0;
+        entry.lastUpdatedAt = now;
+      }
+      recordRateLimit(providerId, retryAfterMs, message, now = Date.now()) {
+        const entry = this.getOrCreateCircuit(providerId);
+        const waitMs = Math.min(MAX_RETRY_AFTER_MS, Math.max(2e3, retryAfterMs ?? DEFAULT_429_COOLDOWN_MS));
+        entry.rateLimitedUntil = now + waitMs;
+        entry.halfOpenProbeInFlight = false;
+        entry.lastErrorCategory = "HTTP_RATE_LIMITED";
+        entry.lastErrorMessage = message || `HTTP 429 (cooldown ${Math.round(waitMs / 1e3)}s)`;
+        entry.lastUpdatedAt = now;
+        entry.failureCount += 1;
+        if (entry.failureCount >= FAILURE_THRESHOLD) {
+          entry.consecutiveTrips += 1;
+          entry.state = "OPEN";
+          entry.openUntil = Math.max(entry.rateLimitedUntil, now + Math.min(MAX_COOLDOWN_MS, BASE_COOLDOWN_MS * Math.pow(2, entry.consecutiveTrips - 1)));
+        }
+      }
+      recordFailure(providerId, category, message, now = Date.now()) {
+        if (category === "USER_CANCELLED") return;
+        const entry = this.getOrCreateCircuit(providerId);
+        entry.halfOpenProbeInFlight = false;
+        entry.lastErrorCategory = category;
+        entry.lastErrorMessage = message;
+        entry.lastUpdatedAt = now;
+        const tripsBreaker = category === "TIMEOUT" || category === "TRANSIENT_NETWORK" || category === "DNS_FAILURE" || category === "HTTP_SERVER_ERROR" || category === "HTTP_RATE_LIMITED";
+        if (!tripsBreaker) return;
+        if (entry.state === "HALF_OPEN") {
+          entry.consecutiveTrips += 1;
+          entry.state = "OPEN";
+          entry.openUntil = now + Math.min(MAX_COOLDOWN_MS, BASE_COOLDOWN_MS * Math.pow(2, entry.consecutiveTrips - 1));
+          return;
+        }
+        entry.failureCount += 1;
+        if (entry.failureCount >= FAILURE_THRESHOLD) {
+          entry.consecutiveTrips += 1;
+          entry.state = "OPEN";
+          entry.openUntil = now + Math.min(MAX_COOLDOWN_MS, BASE_COOLDOWN_MS * Math.pow(2, entry.consecutiveTrips - 1));
+        }
+      }
+      /**
+       * Ordena provedores combinando relevância PT-BR, histórico real de sucesso no dispositivo e prioridade base.
+       */
+      rankProviderOrder(tasks, deviceProfileKey) {
+        return [...tasks].sort((a, b) => {
+          const memA = sourceQualityMemory.getProviderAggregateForDevice(a.providerId, deviceProfileKey);
+          const memB = sourceQualityMemory.getProviderAggregateForDevice(b.providerId, deviceProfileKey);
+          const gateA = this.getCircuitSnapshot(a.providerId);
+          const gateB = this.getCircuitSnapshot(b.providerId);
+          const openPenaltyA = gateA.state === "OPEN" ? -5e4 : gateA.rateLimitedUntil && gateA.rateLimitedUntil > Date.now() ? -4e4 : 0;
+          const openPenaltyB = gateB.state === "OPEN" ? -5e4 : gateB.rateLimitedUntil && gateB.rateLimitedUntil > Date.now() ? -4e4 : 0;
+          const scoreA = openPenaltyA + (a.isPtBr ? 3e3 : 0) + memA.score - a.priority * 200;
+          const scoreB = openPenaltyB + (b.isPtBr ? 3e3 : 0) + memB.score - b.priority * 200;
+          return scoreB - scoreA;
+        });
+      }
+      /**
+       * Executa consultas concorrentes com limite, timeout individual, prazo global,
+       * retry com backoff+jitter, cancelamento e entrega progressiva com early-start.
+       */
+      async run(tasks, options = {}) {
+        const startTime = Date.now();
+        const concurrency = Math.max(1, Math.min(12, options.concurrency ?? 5));
+        const globalDeadlineMs = Math.max(1500, options.globalDeadlineMs ?? 9e3);
+        const earlyStartTailMs = Math.max(150, Math.min(2500, options.earlyStartTailMs ?? 900));
+        const orderedTasks = this.rankProviderOrder(tasks, options.deviceProfileKey);
+        const allItems = [];
+        const outcomes = [];
+        const runAbort = new AbortController();
+        let timedOutGlobally = false;
+        let earlyStarted = false;
+        let stopSpawning = false;
+        let earlyTailTimer = null;
+        const onExternalAbort = () => {
+          stopSpawning = true;
+          runAbort.abort(new Error("USER_CANCELLED"));
+        };
+        if (options.signal) {
+          if (options.signal.aborted) {
+            return {
+              items: [],
+              outcomes: [],
+              earlyStarted: false,
+              timedOutGlobally: false,
+              cancelled: true,
+              totalDurationMs: 0
+            };
+          }
+          options.signal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+        const globalTimer = setTimeout(() => {
+          timedOutGlobally = true;
+          stopSpawning = true;
+          runAbort.abort(new Error("GLOBAL_DISCOVERY_DEADLINE"));
+        }, globalDeadlineMs);
+        let nextIndex = 0;
+        const executeSingleTask = async (task) => {
+          const taskStart = Date.now();
+          const gate = this.checkGate(task.providerId);
+          if (!gate.allowed) {
+            const skippedOutcome = {
+              providerId: task.providerId,
+              providerName: task.providerName,
+              status: gate.reason === "rate_limited" ? "skipped_rate_limited" : "skipped_circuit_open",
+              items: [],
+              durationMs: 0,
+              attempts: 0,
+              retryAfterMs: gate.retryAfterMs,
+              failureCategory: gate.reason === "rate_limited" ? "HTTP_RATE_LIMITED" : "ORIGIN_UNAVAILABLE",
+              errorMessage: gate.reason === "rate_limited" ? "Provedor em cooldown HTTP 429" : "Circuit breaker aberto"
+            };
+            outcomes.push(skippedOutcome);
+            options.onProviderComplete?.(skippedOutcome);
+            return;
+          }
+          const maxRetries = Math.max(0, Math.min(2, task.maxRetries ?? 1));
+          let attempts = 0;
+          let finalOutcome = null;
+          while (attempts <= maxRetries) {
+            if (options.signal?.aborted || runAbort.signal.aborted) {
+              this.releaseHalfOpenProbe(task.providerId);
+              finalOutcome = {
+                providerId: task.providerId,
+                providerName: task.providerName,
+                status: "cancelled",
+                items: [],
+                durationMs: Date.now() - taskStart,
+                attempts,
+                failureCategory: options.signal?.aborted ? "USER_CANCELLED" : "TIMEOUT",
+                errorMessage: options.signal?.aborted ? "Cancelado pelo usu\xE1rio" : "Encerrado por prazo global ou early-start"
+              };
+              break;
+            }
+            attempts += 1;
+            const remainingGlobal = Math.max(300, globalDeadlineMs - (Date.now() - startTime));
+            const effectiveTimeout = Math.min(task.timeoutMs, remainingGlobal);
+            const attemptAbort = new AbortController();
+            const linkAbort = () => attemptAbort.abort(runAbort.signal.reason || new Error("ABORTED"));
+            runAbort.signal.addEventListener("abort", linkAbort, { once: true });
+            let timedOutLocally = false;
+            const attemptTimer = setTimeout(() => {
+              timedOutLocally = true;
+              attemptAbort.abort(new Error("PROVIDER_TIMEOUT"));
+            }, effectiveTimeout);
+            try {
+              const res = await task.execute(attemptAbort.signal, attempts);
+              clearTimeout(attemptTimer);
+              runAbort.signal.removeEventListener("abort", linkAbort);
+              const status = res.httpStatus;
+              if (status === 429 || res.errorCategory === "HTTP_RATE_LIMITED") {
+                const retryAfterMs = parseRetryAfterMs(res.retryAfterHeader);
+                this.recordRateLimit(task.providerId, retryAfterMs, res.errorMessage);
+                finalOutcome = {
+                  providerId: task.providerId,
+                  providerName: task.providerName,
+                  status: "failed",
+                  items: [],
+                  durationMs: Date.now() - taskStart,
+                  attempts,
+                  httpStatus: 429,
+                  retryAfterMs: retryAfterMs ?? DEFAULT_429_COOLDOWN_MS,
+                  failureCategory: "HTTP_RATE_LIMITED",
+                  errorMessage: res.errorMessage || "HTTP 429 Too Many Requests"
+                };
+                break;
+              }
+              if (res.errorCategory || status && status >= 400) {
+                const classified = classifyFailureCategory({
+                  httpStatus: status,
+                  message: res.errorMessage,
+                  retryCount: attempts - 1
+                });
+                const category = res.errorCategory || classified.category;
+                if (classified.retryable && attempts <= maxRetries && !stopSpawning) {
+                  const delayMs = computeBackoffWithJitterMs(attempts);
+                  const waited = await sleepWithAbort(delayMs, runAbort.signal);
+                  if (waited) continue;
+                }
+                this.recordFailure(task.providerId, category, res.errorMessage);
+                finalOutcome = {
+                  providerId: task.providerId,
+                  providerName: task.providerName,
+                  status: "failed",
+                  items: [],
+                  durationMs: Date.now() - taskStart,
+                  attempts,
+                  httpStatus: status,
+                  failureCategory: category,
+                  errorMessage: res.errorMessage || classified.userMessage
+                };
+                break;
+              }
+              this.recordSuccess(task.providerId);
+              const items = Array.isArray(res.items) ? res.items : [];
+              finalOutcome = {
+                providerId: task.providerId,
+                providerName: task.providerName,
+                status: items.length > 0 ? "succeeded" : "empty",
+                items,
+                durationMs: Date.now() - taskStart,
+                attempts,
+                httpStatus: status ?? 200
+              };
+              break;
+            } catch (err) {
+              clearTimeout(attemptTimer);
+              runAbort.signal.removeEventListener("abort", linkAbort);
+              const isUserAbort = Boolean(options.signal?.aborted);
+              const isEarlyStop = Boolean(!isUserAbort && runAbort.signal.aborted && !timedOutLocally);
+              if (isUserAbort || isEarlyStop) {
+                this.releaseHalfOpenProbe(task.providerId);
+                finalOutcome = {
+                  providerId: task.providerId,
+                  providerName: task.providerName,
+                  status: "cancelled",
+                  items: [],
+                  durationMs: Date.now() - taskStart,
+                  attempts,
+                  failureCategory: isUserAbort ? "USER_CANCELLED" : "TIMEOUT",
+                  errorMessage: isUserAbort ? "Cancelado voluntariamente" : "Cancelado ap\xF3s in\xEDcio antecipado ou prazo global"
+                };
+                break;
+              }
+              const classified = classifyFailureCategory({
+                message: timedOutLocally ? `Timeout ap\xF3s ${effectiveTimeout}ms` : err?.message,
+                errorName: timedOutLocally ? "TimeoutError" : err?.name,
+                httpStatus: typeof err?.status === "number" ? err.status : void 0,
+                retryCount: attempts - 1
+              });
+              if (classified.category === "HTTP_RATE_LIMITED") {
+                const retryAfterMs = parseRetryAfterMs(err?.retryAfter);
+                this.recordRateLimit(task.providerId, retryAfterMs, err?.message);
+                finalOutcome = {
+                  providerId: task.providerId,
+                  providerName: task.providerName,
+                  status: "failed",
+                  items: [],
+                  durationMs: Date.now() - taskStart,
+                  attempts,
+                  httpStatus: 429,
+                  retryAfterMs: retryAfterMs ?? DEFAULT_429_COOLDOWN_MS,
+                  failureCategory: "HTTP_RATE_LIMITED",
+                  errorMessage: err?.message || "HTTP 429"
+                };
+                break;
+              }
+              if (classified.retryable && attempts <= maxRetries && !stopSpawning) {
+                const delayMs = computeBackoffWithJitterMs(attempts);
+                const waited = await sleepWithAbort(delayMs, runAbort.signal);
+                if (waited) continue;
+              }
+              this.recordFailure(task.providerId, classified.category, err?.message);
+              finalOutcome = {
+                providerId: task.providerId,
+                providerName: task.providerName,
+                status: "failed",
+                items: [],
+                durationMs: Date.now() - taskStart,
+                attempts,
+                httpStatus: typeof err?.status === "number" ? err.status : void 0,
+                failureCategory: classified.category,
+                errorMessage: timedOutLocally ? `Timeout ap\xF3s ${effectiveTimeout}ms` : err?.message || classified.userMessage
+              };
+              break;
+            }
+          }
+          if (finalOutcome) {
+            if (finalOutcome.items.length > 0) {
+              allItems.push(...finalOutcome.items);
+            }
+            outcomes.push(finalOutcome);
+            options.onProviderComplete?.(finalOutcome);
+            if (!earlyStarted && options.shouldEarlyStart && options.shouldEarlyStart(allItems, finalOutcome)) {
+              earlyStarted = true;
+              stopSpawning = true;
+              if (!earlyTailTimer) {
+                earlyTailTimer = setTimeout(() => {
+                  if (!runAbort.signal.aborted) {
+                    runAbort.abort(new Error("EARLY_START_WINDOW_COMPLETE"));
+                  }
+                }, earlyStartTailMs);
+              }
+            }
+          }
+        };
+        const worker = async () => {
+          while (!stopSpawning && nextIndex < orderedTasks.length && !runAbort.signal.aborted) {
+            const idx = nextIndex++;
+            await executeSingleTask(orderedTasks[idx]);
+          }
+        };
+        const workerCount = Math.min(concurrency, orderedTasks.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        clearTimeout(globalTimer);
+        if (earlyTailTimer) clearTimeout(earlyTailTimer);
+        if (options.signal) {
+          options.signal.removeEventListener("abort", onExternalAbort);
+        }
+        return {
+          items: allItems,
+          outcomes,
+          earlyStarted,
+          timedOutGlobally,
+          cancelled: Boolean(options.signal?.aborted),
+          totalDurationMs: Date.now() - startTime
+        };
+      }
+      getCircuitSnapshot(providerId) {
+        const entry = this.getOrCreateCircuit(providerId);
+        const now = Date.now();
+        const effectiveState = entry.state === "OPEN" && now >= entry.openUntil ? "HALF_OPEN" : entry.state;
+        return {
+          providerId,
+          state: effectiveState,
+          failureCount: entry.failureCount,
+          consecutiveTrips: entry.consecutiveTrips,
+          openUntil: entry.openUntil > now ? entry.openUntil : void 0,
+          rateLimitedUntil: entry.rateLimitedUntil > now ? entry.rateLimitedUntil : void 0,
+          lastErrorCategory: entry.lastErrorCategory,
+          lastErrorMessage: entry.lastErrorMessage,
+          lastUpdatedAt: entry.lastUpdatedAt
+        };
+      }
+      getActiveCircuitBreakers() {
+        const now = Date.now();
+        const list = [];
+        for (const [providerId, entry] of this.circuits.entries()) {
+          const eff = entry.state === "OPEN" && now >= entry.openUntil ? "HALF_OPEN" : entry.state;
+          if (eff === "OPEN" || eff === "HALF_OPEN") {
+            list.push({
+              providerId,
+              state: eff,
+              openUntil: entry.openUntil > now ? entry.openUntil : void 0,
+              failureCount: entry.failureCount
+            });
+          }
+        }
+        return list;
+      }
+      resetProviderCircuit(providerId) {
+        this.circuits.delete(providerId);
+      }
+      resetAllForTest() {
+        this.circuits.clear();
+      }
+    };
+    providerScheduler = new ProviderScheduler();
   }
 });
 
@@ -13626,6 +15080,8 @@ var init_providerRegistry = __esm({
     init_sourceMemory();
     init_sourceReadiness();
     init_animeSeasonNormalizer();
+    init_providerScheduler();
+    init_sourceStateMachine();
     localEngineCache = { active: false, lastCheck: 0 };
     DEFAULT_PROVIDERS = [
       {
@@ -13903,9 +15359,11 @@ var init_providerRegistry = __esm({
       }
       resetCircuitBreakers() {
         this.providerFailures.clear();
+        providerScheduler.resetAllForTest();
       }
       resetCircuitBreaker(id) {
         this.providerFailures.delete(id);
+        providerScheduler.resetProviderCircuit(id);
       }
       loadProviders() {
         try {
@@ -14094,13 +15552,36 @@ var init_providerRegistry = __esm({
       async checkProviderHealth(id) {
         const provider = this.providers.find((p) => p.id === id);
         if (!provider) throw new Error("Provedor n\xE3o encontrado");
+        const isMetadataOnlyProvider = provider.deliveryCapacity === "METADATA_ONLY" || provider.id === "stremio-cinemeta" || provider.id === "stremio-opensubtitles";
         if (provider.requiresConfig && !provider.configKey) {
           this.updateProvider(id, {
             status: "offline",
             latencyMs: void 0,
             lastChecked: (/* @__PURE__ */ new Date()).toISOString(),
             errorMessage: provider.configDescription || "Configura\xE7\xE3o obrigat\xF3ria pendente",
-            healthState: "CONFIGURATION_REQUIRED"
+            healthState: "CONFIGURATION_REQUIRED",
+            healthDimensions: {
+              providerId: provider.id,
+              providerName: provider.name,
+              enabled: provider.enabled,
+              configured: false,
+              requiresConfiguration: true,
+              isMetadataOnly: isMetadataOnlyProvider,
+              isTorrentOnly: provider.deliveryCapacity === "TORRENT_ONLY",
+              manifestReachable: false,
+              manifestValid: false,
+              streamEndpointReachable: null,
+              candidatesReturned: 0,
+              technicallyCompatibleCount: 0,
+              playbackConfirmedCount: 0,
+              circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+              avgDiscoveryMs: 0,
+              avgTtffMs: 0,
+              bufferingRate: 0,
+              lastCheckedAt: Date.now(),
+              lastErrorCategory: "HTTP_AUTH",
+              lastErrorMessage: provider.configDescription || "Configura\xE7\xE3o obrigat\xF3ria pendente"
+            }
           });
           return this.providers.find((p) => p.id === id);
         }
@@ -14109,71 +15590,210 @@ var init_providerRegistry = __esm({
           if (provider.type === "stremio-addon") {
             const client = new StremioClient(provider.url);
             const manifest = await client.getManifest({ totalTimeoutMs: 5e3 });
-            if (!manifest || !manifest.id || !manifest.name) {
-              throw new Error("Manifesto do add-on \xE9 inv\xE1lido");
+            if (!manifest || typeof manifest !== "object" || !manifest.id || !manifest.name) {
+              throw Object.assign(new Error("Manifesto do add-on \xE9 inv\xE1lido"), { kind: "INVALID_MANIFEST" });
+            }
+            const manifestResources = Array.isArray(manifest.resources) ? manifest.resources : [];
+            const supportsStreamResource = manifestResources.length === 0 || manifestResources.some(
+              (r) => r === "stream" || typeof r === "object" && r && r.name === "stream"
+            );
+            if (isMetadataOnlyProvider || !supportsStreamResource) {
+              const latency2 = Date.now() - startTime;
+              this.updateProvider(id, {
+                status: "online",
+                latencyMs: latency2,
+                lastChecked: (/* @__PURE__ */ new Date()).toISOString(),
+                errorMessage: void 0,
+                healthState: "MANIFEST_VALID",
+                deliveryCapacity: "METADATA_ONLY",
+                healthDimensions: {
+                  providerId: provider.id,
+                  providerName: provider.name,
+                  enabled: provider.enabled,
+                  configured: true,
+                  requiresConfiguration: Boolean(provider.requiresConfig),
+                  isMetadataOnly: true,
+                  isTorrentOnly: false,
+                  manifestReachable: true,
+                  manifestValid: true,
+                  streamEndpointReachable: null,
+                  candidatesReturned: 0,
+                  technicallyCompatibleCount: 0,
+                  playbackConfirmedCount: 0,
+                  circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+                  avgDiscoveryMs: latency2,
+                  avgTtffMs: 0,
+                  bufferingRate: 0,
+                  lastCheckedAt: Date.now()
+                }
+              });
+              return this.providers.find((p) => p.id === id);
             }
             let deliveryCapacity = "NOT_TESTED";
             let healthState = "MANIFEST_VALID";
+            let streamEndpointReachable = false;
+            let candidatesReturned = 0;
+            let technicallyCompatibleCount = 0;
+            let streamErrorMessage;
+            let streamErrorCategory;
+            let streamHttpStatus;
             const supportedTypes = manifest.types || ["movie"];
             const testType = supportedTypes.includes("movie") ? "movie" : supportedTypes.includes("series") ? "series" : "anime";
             const testId = testType === "movie" ? "tt0050083" : "tt0903747:1:1";
             try {
               const streamRes = await client.getStreams(testType, testId, { totalTimeoutMs: 5e3 });
+              streamEndpointReachable = true;
               healthState = "STREAM_ENDPOINT_OPERATIONAL";
               if (streamRes && Array.isArray(streamRes.streams) && streamRes.streams.length > 0) {
-                const hasDirect = streamRes.streams.some(
-                  (s) => Boolean(s.url && (s.url.includes(".m3u8") || s.url.includes(".mp4") || s.url.includes(".webm") || s.url.includes(".mkv") || s.url.includes("/api/proxy")))
+                candidatesReturned = streamRes.streams.length;
+                const directList = streamRes.streams.filter(
+                  (s) => Boolean(
+                    s.url && !s.url.includes("127.0.0.1:11470") && !s.url.includes("localhost:11470") && !s.url.includes("embed") && !s.url.includes("iframe") && (s.url.includes(".m3u8") || s.url.includes(".mp4") || s.url.includes(".webm") || s.url.includes(".mpd") || s.url.includes("/api/proxy") || s.sourceType === "hls" || s.sourceType === "mp4")
+                  )
                 );
-                const hasTorrent = streamRes.streams.some((s) => Boolean(s.infoHash) || s.url && s.url.includes("127.0.0.1:11470"));
+                technicallyCompatibleCount = directList.length;
+                const hasDirect = directList.length > 0;
+                const hasTorrent = streamRes.streams.some((s) => Boolean(s.infoHash) || s.url && (s.url.includes("127.0.0.1:11470") || s.url.includes("localhost:11470")));
                 if (hasDirect) {
                   deliveryCapacity = "DIRECT_HTTP_AVAILABLE";
                 } else if (hasTorrent) {
                   deliveryCapacity = "TORRENT_ONLY";
                 } else {
-                  deliveryCapacity = "PLAYABLE_SOURCE_CONFIRMED";
+                  deliveryCapacity = "NO_RESULT_FOR_TEST";
                 }
               } else {
                 deliveryCapacity = "NO_RESULT_FOR_TEST";
               }
             } catch (streamErr) {
+              streamEndpointReachable = false;
+              streamHttpStatus = streamErr?.status;
+              const classified = classifyFailureCategory({
+                httpStatus: streamErr?.status,
+                errorName: streamErr?.name,
+                message: streamErr?.message
+              });
+              streamErrorCategory = classified.category;
+              streamErrorMessage = streamErr?.message || "Falha no endpoint /stream";
               if (streamErr?.kind === "RATE_LIMITED" || streamErr?.status === 429) {
                 healthState = "RATE_LIMITED";
               } else if (streamErr?.kind === "AUTH_REQUIRED" || streamErr?.status === 401 || streamErr?.status === 403) {
                 healthState = "AUTH_REQUIRED";
+              } else if (classified.category === "TIMEOUT") {
+                healthState = "TIMEOUT";
               } else {
                 healthState = "STREAM_ENDPOINT_UNREACHABLE";
               }
             }
             const latency = Date.now() - startTime;
+            const finalStatus = streamEndpointReachable ? "online" : "error";
             this.updateProvider(id, {
-              status: "online",
+              status: finalStatus,
               latencyMs: latency,
               lastChecked: (/* @__PURE__ */ new Date()).toISOString(),
-              errorMessage: void 0,
+              errorMessage: streamEndpointReachable ? void 0 : streamErrorMessage,
               healthState,
-              deliveryCapacity
+              deliveryCapacity,
+              healthDimensions: {
+                providerId: provider.id,
+                providerName: provider.name,
+                enabled: provider.enabled,
+                configured: true,
+                requiresConfiguration: Boolean(provider.requiresConfig),
+                isMetadataOnly: false,
+                isTorrentOnly: deliveryCapacity === "TORRENT_ONLY",
+                manifestReachable: true,
+                manifestValid: true,
+                streamEndpointReachable,
+                candidatesReturned,
+                technicallyCompatibleCount,
+                playbackConfirmedCount: 0,
+                // Só pode ser incrementado via confirmação real de frames no player!
+                circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+                httpStatus: streamHttpStatus,
+                avgDiscoveryMs: latency,
+                avgTtffMs: 0,
+                bufferingRate: 0,
+                lastCheckedAt: Date.now(),
+                lastErrorCategory: streamErrorCategory,
+                lastErrorMessage: streamErrorMessage
+              }
             });
           } else {
             const res = await fetch(provider.url, { signal: AbortSignal.timeout(6e3) });
-            await res.body?.cancel();
+            const contentType = (res.headers.get("content-type") || "").toLowerCase();
+            await res.body?.cancel().catch(() => {
+            });
             const latency = Date.now() - startTime;
+            const isHtml = contentType.includes("text/html");
+            const okMedia = res.ok && !isHtml;
             this.updateProvider(id, {
-              status: res.ok ? "online" : "error",
+              status: okMedia ? "online" : "error",
               latencyMs: latency,
               lastChecked: (/* @__PURE__ */ new Date()).toISOString(),
-              errorMessage: res.ok ? void 0 : `Status HTTP ${res.status}`,
-              healthState: res.ok ? "STREAM_ENDPOINT_OPERATIONAL" : "STREAM_ENDPOINT_UNREACHABLE",
-              deliveryCapacity: res.ok ? "DIRECT_HTTP_AVAILABLE" : "NOT_TESTED"
+              errorMessage: okMedia ? void 0 : isHtml ? "Origem retornou HTML em vez de m\xEDdia" : `Status HTTP ${res.status}`,
+              healthState: okMedia ? "STREAM_ENDPOINT_OPERATIONAL" : res.status === 429 ? "RATE_LIMITED" : res.status === 401 || res.status === 403 ? "AUTH_REQUIRED" : "STREAM_ENDPOINT_UNREACHABLE",
+              deliveryCapacity: okMedia ? "DIRECT_HTTP_AVAILABLE" : "NOT_TESTED",
+              healthDimensions: {
+                providerId: provider.id,
+                providerName: provider.name,
+                enabled: provider.enabled,
+                configured: true,
+                requiresConfiguration: Boolean(provider.requiresConfig),
+                isMetadataOnly: false,
+                isTorrentOnly: false,
+                manifestReachable: res.ok,
+                manifestValid: okMedia,
+                streamEndpointReachable: okMedia,
+                candidatesReturned: okMedia ? 1 : 0,
+                technicallyCompatibleCount: okMedia ? 1 : 0,
+                playbackConfirmedCount: 0,
+                circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+                httpStatus: res.status,
+                avgDiscoveryMs: latency,
+                avgTtffMs: 0,
+                bufferingRate: 0,
+                lastCheckedAt: Date.now(),
+                lastErrorCategory: okMedia ? void 0 : classifyFailureCategory({ httpStatus: res.status, message: isHtml ? "text/html" : void 0 }).category
+              }
             });
           }
         } catch (err) {
+          const classified = classifyFailureCategory({
+            httpStatus: err?.status,
+            errorName: err?.name,
+            message: err?.message
+          });
+          const healthState = err?.status === 429 || err?.kind === "RATE_LIMITED" ? "RATE_LIMITED" : err?.status === 401 || err?.status === 403 || err?.kind === "AUTH_REQUIRED" ? "AUTH_REQUIRED" : classified.category === "TIMEOUT" ? "TIMEOUT" : "MANIFEST_UNREACHABLE";
           this.updateProvider(id, {
             status: "error",
             latencyMs: Date.now() - startTime,
             lastChecked: (/* @__PURE__ */ new Date()).toISOString(),
-            errorMessage: err.message || "Falha de conex\xE3o",
-            healthState: "MANIFEST_UNREACHABLE",
-            deliveryCapacity: "NOT_TESTED"
+            errorMessage: err?.message || "Falha de conex\xE3o",
+            healthState,
+            deliveryCapacity: isMetadataOnlyProvider ? "METADATA_ONLY" : "NOT_TESTED",
+            healthDimensions: {
+              providerId: provider.id,
+              providerName: provider.name,
+              enabled: provider.enabled,
+              configured: !(provider.requiresConfig && !provider.configKey),
+              requiresConfiguration: Boolean(provider.requiresConfig),
+              isMetadataOnly: isMetadataOnlyProvider,
+              isTorrentOnly: provider.deliveryCapacity === "TORRENT_ONLY",
+              manifestReachable: err?.kind === "INVALID_MANIFEST",
+              manifestValid: false,
+              streamEndpointReachable: false,
+              candidatesReturned: 0,
+              technicallyCompatibleCount: 0,
+              playbackConfirmedCount: 0,
+              circuitState: providerScheduler.getCircuitSnapshot(provider.id).state,
+              httpStatus: err?.status,
+              avgDiscoveryMs: Date.now() - startTime,
+              avgTtffMs: 0,
+              bufferingRate: 0,
+              lastCheckedAt: Date.now(),
+              lastErrorCategory: classified.category,
+              lastErrorMessage: err?.message || "Falha de conex\xE3o"
+            }
           });
         }
         return this.providers.find((p) => p.id === id);
@@ -14273,6 +15893,20 @@ var init_providerRegistry = __esm({
           if (!options?.bypassNegativeCache) {
             const cachedNeg = this.negativeCache.get(cacheKey);
             if (cachedNeg && !cachedNeg.inconclusive && Date.now() - cachedNeg.timestamp < 15e3) {
+              if (options?.onProviderResult) {
+                const providers = this.getEligibleProviders(type);
+                for (const p of providers) {
+                  options.onProviderResult({
+                    providerId: p.id,
+                    providerName: p.name,
+                    durationMs: 0,
+                    outcome: "SUCCESS_EMPTY",
+                    success: true,
+                    streamCount: 0,
+                    isTimeout: false
+                  });
+                }
+              }
               releaseListener();
               return Promise.resolve([]);
             }
@@ -14324,7 +15958,7 @@ var init_providerRegistry = __esm({
         const effectiveCacheKey = cacheKey || JSON.stringify(["v7_canonical_identity", type, id.id, id.tmdbId, id.imdbId, id.title, id.originalTitle, id.year, episode?.season, episode?.episode]);
         const effectiveGen = generation ?? this.cacheGeneration;
         const activeSignal = sharedSignal || options?.signal;
-        if (options?.forceRefresh || options?.isRetryAttempt || options?.bypassNegativeCache) {
+        if (options?.forceRefresh && !options?.isRetryAttempt) {
           this.resetCircuitBreakers();
         }
         const providerOutcomes = /* @__PURE__ */ new Map();
@@ -14675,9 +16309,11 @@ var init_providerRegistry = __esm({
             let providerStreamCount = 0;
             let providerError;
             let httpStatusCode;
+            let retryAfterMs;
             let rawResponse = null;
             const failureRecord = this.providerFailures.get(addon.id);
-            if (failureRecord && failureRecord.cooldownUntil && Date.now() < failureRecord.cooldownUntil) {
+            const legacyBlocked = Boolean(failureRecord && failureRecord.cooldownUntil && Date.now() < failureRecord.cooldownUntil);
+            if (legacyBlocked) {
               providerOutcomes.set(addon.id, "SKIPPED");
               const detail = {
                 providerId: addon.id,
@@ -14688,6 +16324,22 @@ var init_providerRegistry = __esm({
                 isTimeout: false,
                 success: false,
                 error: "Provedor em cooldown tempor\xE1rio"
+              };
+              options?.onProviderResult?.(detail);
+              return [];
+            }
+            const schedulerDecision = providerScheduler.checkGate(addon.id);
+            if (!schedulerDecision.allowed) {
+              providerOutcomes.set(addon.id, "SKIPPED");
+              const detail = {
+                providerId: addon.id,
+                providerName: addon.name,
+                durationMs: 0,
+                outcome: "SKIPPED",
+                streamCount: 0,
+                isTimeout: false,
+                success: false,
+                error: schedulerDecision.reason === "rate_limited" ? "Provedor em pausa por rate-limit (HTTP 429)" : "Circuit breaker aberto temporariamente"
               };
               options?.onProviderResult?.(detail);
               return [];
@@ -14726,6 +16378,9 @@ var init_providerRegistry = __esm({
                 providerError = err?.message || "Falha na consulta prim\xE1ria";
                 if (err && err.status) {
                   httpStatusCode = err.status;
+                }
+                if (err && (err.retryAfterMs || err.retryAfter)) {
+                  retryAfterMs = typeof err.retryAfterMs === "number" ? err.retryAfterMs : parseRetryAfterMs(String(err.retryAfter));
                 }
                 return null;
               });
@@ -14874,12 +16529,27 @@ var init_providerRegistry = __esm({
                 outcome = "INVALID_RESPONSE";
               }
               providerOutcomes.set(addon.id, outcome);
-              if (outcome === "SUCCESS_WITH_STREAMS" || outcome === "SUCCESS_EMPTY") {
+              if (userAborted) {
+                providerScheduler.releaseHalfOpenProbe(addon.id);
+              } else if (outcome === "SUCCESS_WITH_STREAMS" || outcome === "SUCCESS_EMPTY") {
                 this.providerFailures.delete(addon.id);
+                providerScheduler.recordSuccess(addon.id);
+              } else if (httpStatusCode === 429 && !userAborted) {
+                const effectiveCooldown = Math.max(5e3, Math.min(3e5, retryAfterMs || 3e4));
+                const currentFailures = (this.providerFailures.get(addon.id)?.count || 0) + 1;
+                this.providerFailures.set(addon.id, { count: currentFailures, cooldownUntil: Date.now() + effectiveCooldown });
+                providerScheduler.recordRateLimit(addon.id, effectiveCooldown, providerError);
               } else if ((outcome === "TIMEOUT" || outcome === "NETWORK_FAILURE" || httpStatusCode && httpStatusCode >= 500) && !userAborted) {
                 const currentFailures = (this.providerFailures.get(addon.id)?.count || 0) + 1;
                 const cooldownUntil = currentFailures >= 4 ? Date.now() + 6e4 : 0;
                 this.providerFailures.set(addon.id, { count: currentFailures, cooldownUntil });
+                const failureCat = classifyFailureCategory({
+                  httpStatus: httpStatusCode,
+                  message: providerError
+                }).category;
+                providerScheduler.recordFailure(addon.id, failureCat, providerError);
+              } else {
+                providerScheduler.releaseHalfOpenProbe(addon.id);
               }
               const providerQueryConcluded = outcome === "SUCCESS_WITH_STREAMS" || outcome === "SUCCESS_EMPTY";
               playbackOptimizerService.recordProviderResult(addon.id, duration, providerQueryConcluded);
@@ -16392,13 +18062,13 @@ var init_CatalogEligibilityService = __esm({
 });
 
 // src/core/catalog/theatricalFilterService.ts
-var STORAGE_KEY, TheatricalFilterService, theatricalFilterService;
+var STORAGE_KEY2, TheatricalFilterService, theatricalFilterService;
 var init_theatricalFilterService = __esm({
   "src/core/catalog/theatricalFilterService.ts"() {
     init_types();
     init_tmdbClient();
     init_CatalogEligibilityService();
-    STORAGE_KEY = "zapitv_theatrical_evaluations_v3";
+    STORAGE_KEY2 = "zapitv_theatrical_evaluations_v3";
     TheatricalFilterService = class {
       constructor() {
         this.cache = /* @__PURE__ */ new Map();
@@ -16417,7 +18087,7 @@ var init_theatricalFilterService = __esm({
             localStorage.removeItem("zapitv_theatrical_evaluations");
           } catch {
           }
-          const raw = localStorage.getItem(STORAGE_KEY);
+          const raw = localStorage.getItem(STORAGE_KEY2);
           if (raw) {
             const parsed = JSON.parse(raw);
             const now = Date.now();
@@ -16444,7 +18114,7 @@ var init_theatricalFilterService = __esm({
           for (const [k, v] of this.cache.entries()) {
             obj[k] = v;
           }
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(obj));
+          localStorage.setItem(STORAGE_KEY2, JSON.stringify(obj));
         } catch {
         }
       }
@@ -16976,7 +18646,7 @@ var init_theatricalFilterService = __esm({
       clearCache() {
         this.cache.clear();
         if (typeof window !== "undefined" && window.localStorage) {
-          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(STORAGE_KEY2);
           localStorage.removeItem("zapitv_theatrical_evaluations");
         }
       }
@@ -20044,6 +21714,8 @@ var init_sourceSelectionService = __esm({
     init_sourceConfidenceEngine();
     init_PlaybackOptimizerService();
     init_sourceReadiness();
+    init_deviceCapabilityDetector();
+    init_sourceQualityMemory();
     QUALITY_SCORES = {
       "4K": 50,
       "2160p": 50,
@@ -20117,11 +21789,29 @@ var init_sourceSelectionService = __esm({
         const codecEval = audioCodecService.getAudioCodecScore(stream);
         const codecBonus = codecEval.bonus;
         const codecExplanation = ` \u2022 ${codecEval.explanation}`;
+        const deviceProfile = deviceCapabilityDetector.detect();
+        const deviceCompat = deviceCapabilityDetector.assessCompatibility(stream, deviceProfile);
+        let deviceCompatModifier = 0;
+        let deviceCompatExplanation = "";
+        const isHardVideoOrContainerIncompat = !deviceCompat.compatible && (deviceCompat.failureCategory === "SECURITY_BLOCKED" || deviceCompat.failureCategory === "TORRENT_NO_ENGINE" || deviceCompat.failureCategory === "CODEC_INCOMPATIBLE" && (deviceCompat.container === "mkv" || deviceCompat.videoCodec === "hevc" || deviceCompat.videoCodec === "av1" || deviceCompat.videoCodec === "vp9" || deviceCompat.audioCodec === "dts"));
+        if (isHardVideoOrContainerIncompat) {
+          deviceCompatModifier = -12e4;
+          deviceCompatExplanation = ` \u2022 Incompat\xEDvel com dispositivo (${deviceCompat.reasons[0] || "codec/container"})`;
+        }
         const providerId = stream.providerId;
         let providerBonus = 0;
         let providerExplanation = "";
         if (providerId) {
           providerBonus = playbackOptimizerService.getProviderScore(providerId);
+          const protocolKey = stream.sourceType === "hls" || stream.url?.includes(".m3u8") ? "hls" : stream.sourceType === "dash" || stream.url?.includes(".mpd") ? "dash" : "http_direct";
+          const memScore = sourceQualityMemory.computeQualityScore({
+            providerId,
+            deviceProfileKey: deviceProfile.profileKey,
+            mediaFormat: String(options.identity?.type || "").toLowerCase() === "movie" || String(options.identity?.type || "").toLowerCase() === "filme" ? "movie" : String(options.identity?.type || "").toLowerCase() === "anime" ? "anime" : "series",
+            protocol: protocolKey,
+            compatProfile: `${deviceCompat.container}:${deviceCompat.videoCodec}:${deviceCompat.audioCodec}`
+          });
+          providerBonus += Math.round(memScore.score * 0.25);
           if (providerBonus > 0) providerExplanation = " \u2022 Provedor R\xE1pido";
           else if (providerBonus < 0) providerExplanation = " \u2022 Provedor Inst\xE1vel";
         }
@@ -20136,15 +21826,21 @@ var init_sourceSelectionService = __esm({
             break;
           }
         }
-        if (netProfile.isSlowConnection) {
+        if (options.preferredQuality) {
+          const prefQ = options.preferredQuality.toLowerCase();
+          if (combined.includes(prefQ) || stream.quality && stream.quality.toLowerCase().includes(prefQ)) {
+            qualityBonus += 2500;
+          }
+        }
+        if (netProfile.isSlowConnection || deviceProfile.hardwareTier === "eco") {
           if (qualityBonus >= 50) {
-            networkBonus -= 25e3;
-            networkExplanation = " \u2022 4K evitado em rede lenta";
+            networkBonus -= netProfile.isSlowConnection ? 25e3 : 8e3;
+            networkExplanation = netProfile.isSlowConnection ? " \u2022 4K evitado em rede lenta" : " \u2022 4K despriorizado em dispositivo eco";
           }
           if (stream.sourceType === "hls" || stream.url && stream.url.includes(".m3u8")) {
-            networkBonus += 8e3;
+            networkBonus += netProfile.isSlowConnection ? 8e3 : 3e3;
             networkExplanation = " \u2022 HLS ABR Priorizado";
-          } else if (qualityBonus <= 30) {
+          } else if (qualityBonus <= 30 && netProfile.isSlowConnection) {
             networkBonus += 4e3;
           }
         }
@@ -20152,7 +21848,9 @@ var init_sourceSelectionService = __esm({
         const isNotWebReady = stream.behaviorHints?.notWebReady === true;
         const webReadyPenalty = isEngineTorrent ? -8e4 : isNotWebReady ? -15e3 : 0;
         const webReadyExplanation = isEngineTorrent ? " (Requer motor externo)" : isNotWebReady ? " (Web-ready restrito)" : "";
-        const performanceModifiers = providerBonus + networkBonus;
+        const preferDubbed = options.preferDubbed !== false;
+        const dubbedPrefOffset = preferDubbed ? 0 : -65e3;
+        const performanceModifiers = providerBonus + networkBonus + deviceCompatModifier;
         if (audio.tier === "dubbed_ptbr") {
           let subTierBonus = 2e3;
           let subExplanation = "estado de legendas desconhecido";
@@ -20169,7 +21867,7 @@ var init_sourceSelectionService = __esm({
             subTierBonus = 500;
             subExplanation = "placas em outro idioma";
           }
-          const score2 = 1e5 + subTierBonus + qualityBonus + confidenceBonus + webReadyPenalty + codecBonus + performanceModifiers;
+          const score2 = 1e5 + dubbedPrefOffset + subTierBonus + qualityBonus + confidenceBonus + webReadyPenalty + codecBonus + performanceModifiers;
           return {
             score: score2,
             priority: 1,
@@ -20179,7 +21877,7 @@ var init_sourceSelectionService = __esm({
             audioAnalysis: audio,
             subtitleAnalysis: sub,
             codecInfo,
-            explanation: `Prioridade 1: \xC1udio Dublado PT-BR (${subExplanation}, score: ${score2})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${providerExplanation}${networkExplanation}`
+            explanation: `Prioridade 1: \xC1udio Dublado PT-BR (${subExplanation}, score: ${score2})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${deviceCompatExplanation}${providerExplanation}${networkExplanation}`
           };
         }
         if (audio.tier === "dual_audio") {
@@ -20250,7 +21948,8 @@ var init_sourceSelectionService = __esm({
         const isForeignHardsub = sub.format === "hardsub_foreign";
         const baseScore = isForeignHardsub ? 1e3 : 5e3;
         const rawScore = baseScore + qualityBonus + confidenceBonus + webReadyPenalty + codecBonus + performanceModifiers;
-        const score = Math.max(100, rawScore);
+        const hasEliminatoryPenalty = confidenceBonus < 0 || webReadyPenalty < 0 || deviceCompatModifier < -5e4;
+        const score = hasEliminatoryPenalty ? rawScore : Math.max(100, rawScore);
         return {
           score,
           priority: 6,
@@ -20260,7 +21959,7 @@ var init_sourceSelectionService = __esm({
           audioAnalysis: audio,
           subtitleAnalysis: sub,
           codecInfo,
-          explanation: `Prioridade 6: Idioma estrangeiro / Hardsub estrangeiro (score: ${score})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${providerExplanation}${networkExplanation}`
+          explanation: `Prioridade 6: Idioma estrangeiro / Hardsub estrangeiro (score: ${score})${confidenceExplanation}${webReadyExplanation}${codecExplanation}${deviceCompatExplanation}${providerExplanation}${networkExplanation}`
         };
       }
       /**
@@ -20286,7 +21985,9 @@ var init_sourceSelectionService = __esm({
         const scored = streams.map((stream) => {
           const evaluation = this.evaluateStream(stream, {
             hasExternalPtSub: options.hasExternalPtSub,
-            identity: options.identity
+            identity: options.identity,
+            preferDubbed: options.preferDubbed,
+            preferredQuality: options.preferredQuality
           });
           return {
             stream,
@@ -28691,8 +30392,18 @@ var permittedProviders = /* @__PURE__ */ new Set([
   "torrentio-global",
   "magnetflix-animes",
   "zapitv-cinema-aberto",
+  "zapitv-archive-org",
+  "zapitv-wikimedia-commons",
+  "zapitv-open-culture",
+  "zapitv-blender-open",
   "zapitv-public-domain",
   "stremio-public-domain-web",
+  "cinetorrent-pt",
+  "thepiratebay-plus",
+  "brazuca-torrents",
+  "orion-addon",
+  "my-cine",
+  "aiostreams",
   "zapitv-verified",
   "zapitv-series",
   "zapitv-catalog"
@@ -32280,6 +33991,7 @@ var AuthorizedAddonsRegistry = class _AuthorizedAddonsRegistry {
   constructor() {
     this.addons = /* @__PURE__ */ new Map();
     this.adminApprovedOrigins = /* @__PURE__ */ new Set();
+    this.ephemeralCircuits = /* @__PURE__ */ new Map();
     for (const addon of FACTORY_AUTHORIZED_ADDONS) {
       this.addons.set(addon.id, { ...addon });
     }
@@ -32341,23 +34053,36 @@ var AuthorizedAddonsRegistry = class _AuthorizedAddonsRegistry {
   updateAddonConfig(id, updates) {
     const addon = this.addons.get(id);
     if (addon) {
-      Object.assign(addon, updates);
+      const nextBaseUrl = updates.baseUrl || addon.baseUrl;
+      let nextOrigin = updates.origin || addon.origin;
+      if (updates.baseUrl && !updates.origin) {
+        try {
+          nextOrigin = updates.baseUrl.startsWith("http") ? new URL(updates.baseUrl).origin : "internal";
+        } catch {
+        }
+      }
+      Object.assign(addon, updates, { baseUrl: nextBaseUrl, origin: nextOrigin });
     } else if (updates.baseUrl) {
+      let computedOrigin = "internal";
+      try {
+        computedOrigin = updates.origin || (updates.baseUrl.startsWith("http") ? new URL(updates.baseUrl).origin : "internal");
+      } catch {
+      }
       this.addons.set(id, {
         id,
         name: updates.name || id,
         baseUrl: updates.baseUrl,
-        origin: updates.origin || (updates.baseUrl.startsWith("http") ? new URL(updates.baseUrl).origin : "internal"),
         supportedTypes: updates.supportedTypes || ["movie", "series", "anime"],
         supportedResources: updates.supportedResources || ["manifest", "stream"],
         requiresConfig: Boolean(updates.requiresConfig),
         preferredMethod: updates.preferredMethod || "direct",
         corsSupport: updates.corsSupport || "full",
         timeoutPolicy: updates.timeoutPolicy || { directTimeoutMs: 3e3, maxBudgetMs: 6e3 },
-        healthState: updates.healthState || "STREAM_ENDPOINT_OPERATIONAL",
+        healthState: updates.healthState || "MANIFEST_VALID",
         deliveryCapacity: updates.deliveryCapacity || "NOT_TESTED",
         failureCount: 0,
-        ...updates
+        ...updates,
+        origin: computedOrigin
       });
     }
   }
@@ -32381,6 +34106,7 @@ var AuthorizedAddonsRegistry = class _AuthorizedAddonsRegistry {
     }
   }
   resetCircuitBreakers() {
+    this.ephemeralCircuits.clear();
     for (const addon of this.addons.values()) {
       addon.failureCount = 0;
       addon.circuitBreakerUntil = void 0;
@@ -32390,6 +34116,7 @@ var AuthorizedAddonsRegistry = class _AuthorizedAddonsRegistry {
     }
   }
   resetAddonCircuitBreaker(id) {
+    this.ephemeralCircuits.delete(id);
     const addon = this.addons.get(id);
     if (addon) {
       addon.failureCount = 0;
@@ -32399,48 +34126,111 @@ var AuthorizedAddonsRegistry = class _AuthorizedAddonsRegistry {
       }
     }
   }
-  updateAddonHealth(id, health, capacity, failureIncrement = false) {
-    let addon = this.addons.get(id);
+  updateAddonHealth(id, health, capacity, failureIncrement = false, dimensions) {
+    const addon = this.addons.get(id);
     if (!addon) {
-      addon = {
-        id,
-        name: id,
-        baseUrl: "https://" + id + ".test",
-        origin: "https://" + id + ".test",
-        supportedTypes: ["movie", "series", "anime"],
-        supportedResources: ["manifest", "stream"],
-        requiresConfig: false,
-        preferredMethod: "direct",
-        corsSupport: "full",
-        timeoutPolicy: { directTimeoutMs: 3e3, maxBudgetMs: 6e3 },
-        healthState: health,
-        deliveryCapacity: capacity || "NOT_TESTED",
-        failureCount: 0
-      };
-      this.addons.set(id, addon);
+      const eph = this.ephemeralCircuits.get(id) || { failureCount: 0 };
+      if (health === "RATE_LIMITED") {
+        const waitMs = Math.min(3e5, Math.max(5e3, dimensions?.retryAfterMs ?? 45e3));
+        eph.rateLimitedUntil = Date.now() + waitMs;
+      }
+      if (failureIncrement) {
+        eph.failureCount += 1;
+        if (eph.failureCount >= 4) {
+          eph.circuitBreakerUntil = Date.now() + 6e4;
+        }
+      } else {
+        eph.failureCount = 0;
+        eph.circuitBreakerUntil = void 0;
+        if (health !== "RATE_LIMITED") eph.rateLimitedUntil = void 0;
+      }
+      this.ephemeralCircuits.set(id, eph);
+      return;
     }
+    const isMetadataOnly = addon.deliveryCapacity === "METADATA_ONLY" || !addon.supportedResources.includes("stream");
     addon.healthState = health;
-    if (capacity) addon.deliveryCapacity = capacity;
+    if (capacity && !(isMetadataOnly && capacity !== "METADATA_ONLY")) {
+      addon.deliveryCapacity = capacity;
+    }
     addon.lastChecked = (/* @__PURE__ */ new Date()).toISOString();
+    if (dimensions) {
+      addon.healthDimensions = {
+        measured: true,
+        manifestReachable: false,
+        manifestValid: false,
+        streamEndpointReachable: isMetadataOnly ? null : false,
+        candidatesReturned: 0,
+        technicallyCompatibleCount: 0,
+        playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+        ...addon.healthDimensions,
+        ...dimensions
+      };
+    }
+    if (health === "RATE_LIMITED") {
+      const waitMs = Math.min(3e5, Math.max(5e3, dimensions?.retryAfterMs ?? 45e3));
+      addon.rateLimitedUntil = Date.now() + waitMs;
+    }
     if (failureIncrement) {
       addon.failureCount += 1;
       if (addon.failureCount >= 4) {
         addon.circuitBreakerUntil = Date.now() + 6e4;
-        addon.healthState = "TEMPORARILY_UNAVAILABLE";
+        if (health !== "RATE_LIMITED" && health !== "AUTH_REQUIRED" && health !== "CONFIGURATION_REQUIRED") {
+          addon.healthState = "TEMPORARILY_UNAVAILABLE";
+        }
       }
     } else {
       addon.failureCount = 0;
       addon.circuitBreakerUntil = void 0;
+      if (health !== "RATE_LIMITED") {
+        addon.rateLimitedUntil = void 0;
+      }
     }
+  }
+  getAddonDimensions(addon) {
+    if (addon.healthDimensions) {
+      return addon.healthDimensions;
+    }
+    const isMetadataOnly = addon.deliveryCapacity === "METADATA_ONLY" || !addon.supportedResources.includes("stream");
+    return {
+      measured: Boolean(addon.lastChecked),
+      manifestReachable: Boolean(addon.lastChecked) && addon.healthState !== "MANIFEST_UNREACHABLE",
+      manifestValid: Boolean(addon.lastChecked) && (addon.healthState === "MANIFEST_VALID" || addon.healthState === "STREAM_ENDPOINT_OPERATIONAL"),
+      streamEndpointReachable: isMetadataOnly || addon.requiresConfig ? null : Boolean(addon.lastChecked) && addon.healthState === "STREAM_ENDPOINT_OPERATIONAL",
+      candidatesReturned: 0,
+      technicallyCompatibleCount: 0,
+      playbackConfirmedCount: 0
+    };
   }
   isCircuitBreakerOpen(id) {
     const addon = this.addons.get(id);
-    if (!addon || !addon.circuitBreakerUntil) return false;
+    if (!addon) {
+      const eph = this.ephemeralCircuits.get(id);
+      if (!eph || !eph.circuitBreakerUntil) return false;
+      if (Date.now() < eph.circuitBreakerUntil) return true;
+      eph.circuitBreakerUntil = void 0;
+      eph.failureCount = 0;
+      return false;
+    }
+    if (!addon.circuitBreakerUntil) return false;
     if (Date.now() < addon.circuitBreakerUntil) {
       return true;
     }
     addon.circuitBreakerUntil = void 0;
     addon.failureCount = 0;
+    return false;
+  }
+  isRateLimited(id) {
+    const addon = this.addons.get(id);
+    if (!addon) {
+      const eph = this.ephemeralCircuits.get(id);
+      if (!eph || !eph.rateLimitedUntil) return false;
+      if (Date.now() < eph.rateLimitedUntil) return true;
+      eph.rateLimitedUntil = void 0;
+      return false;
+    }
+    if (!addon.rateLimitedUntil) return false;
+    if (Date.now() < addon.rateLimitedUntil) return true;
+    addon.rateLimitedUntil = void 0;
     return false;
   }
 };
@@ -32569,7 +34359,16 @@ function createMetadataProxy(get = publicHttpGet) {
       if (!upstream.ok) {
         event.reason = "UPSTREAM_HTTP";
         const status = [429, 404, 401, 403].includes(upstream.status) ? upstream.status : 502;
-        return res.status(status).json({ code: upstream.status === 429 ? "RATE_LIMITED" : [401, 403].includes(upstream.status) ? "AUTH_REQUIRED" : "UPSTREAM_ERROR", status: upstream.status, error: "Metadados temporariamente indispon\xEDveis." });
+        const retryAfter = upstream.status === 429 ? upstream.headers.get("retry-after") : null;
+        if (retryAfter && /^[\w, :+-]{1,40}$/.test(retryAfter.trim())) {
+          res.setHeader("Retry-After", retryAfter.trim());
+        }
+        return res.status(status).json({
+          code: upstream.status === 429 ? "RATE_LIMITED" : [401, 403].includes(upstream.status) ? "AUTH_REQUIRED" : "UPSTREAM_ERROR",
+          status: upstream.status,
+          ...retryAfter ? { retryAfter: retryAfter.trim() } : {},
+          error: "Metadados temporariamente indispon\xEDveis."
+        });
       }
       if (!jsonType) {
         event.reason = "CONTENT_TYPE_BLOCKED";
@@ -32599,6 +34398,9 @@ function createMetadataProxy(get = publicHttpGet) {
     }
   };
 }
+
+// server.ts
+init_providerScheduler();
 
 // src/server/livetv/epgSyncService.ts
 import fs5 from "fs";
@@ -83894,10 +85696,10 @@ ${s.name?.split("\n")[1] || "1080p"}`,
       if (!["http:", "https:"].includes(parsed.protocol)) {
         return res.status(400).json({ error: "Protocolo inv\xE1lido" });
       }
-      try {
-        await resolvePublicTarget(targetUrl);
-      } catch (error) {
-        recordMetadataProxyPreflightFailure(targetUrl, error, Date.now() - proxyStarted);
+      const literalHost = parsed.hostname.toLowerCase();
+      const isLiteralPrivate = literalHost === "localhost" || literalHost.endsWith(".localhost") || literalHost.endsWith(".local") || literalHost.endsWith(".internal") || literalHost === "metadata.google.internal" || /^(?:127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(?:1[6-9]|2\d|3[01])\.|\[?::1\]?$)/.test(literalHost);
+      if (isLiteralPrivate || parsed.username || parsed.password) {
+        recordMetadataProxyPreflightFailure(targetUrl, new Error("Destino n\xE3o permitido"), Date.now() - proxyStarted);
         return res.status(502).json({ error: "Destino n\xE3o permitido" });
       }
       const policy = await getAuthPolicy();
@@ -83917,6 +85719,15 @@ ${s.name?.split("\n")[1] || "1080p"}`,
       }
       if (!allowPublicRequest(`metadata:${req.ip || "unknown"}`, 600)) {
         return res.status(429).set("Retry-After", "60").json({ error: "Limite tempor\xE1rio de metadados excedido." });
+      }
+      if (!isAddonMetadataUrl(targetUrl) || req.headers.range) {
+        return metadataProxy(req, res);
+      }
+      try {
+        await resolvePublicTarget(targetUrl);
+      } catch (error) {
+        recordMetadataProxyPreflightFailure(targetUrl, error, Date.now() - proxyStarted);
+        return res.status(502).json({ error: "Destino n\xE3o permitido" });
       }
       return metadataProxy(req, res);
     } catch {
@@ -83939,12 +85750,13 @@ ${s.name?.split("\n")[1] || "1080p"}`,
           isEligible,
           type: a.deliveryCapacity === "METADATA_ONLY" ? "metadata-addon" : "stremio-addon",
           priority: a.priority ?? addons.indexOf(a) + 1,
-          isPtBr: a.id.includes("dublado") || a.id.includes("pt-br") || a.id.includes("brazuca"),
-          status: a.healthState === "STREAM_ENDPOINT_OPERATIONAL" ? "online" : a.healthState === "TEMPORARILY_UNAVAILABLE" ? "checking" : "offline",
+          isPtBr: /(?:dublado|pt-br|brazuca|froststream|fenixflix|magnetflix|cinema-aberto|blender-open|cinetorrent|my-cine)/i.test(a.id) || /pt-br|dublad|brazuca|nacional/i.test(a.name),
+          status: a.healthState === "STREAM_ENDPOINT_OPERATIONAL" ? "online" : a.healthState === "TEMPORARILY_UNAVAILABLE" || a.healthState === "RATE_LIMITED" ? "checking" : "offline",
           supportedMediaTypes: a.supportedTypes,
           healthState: a.healthState,
           deliveryCapacity: a.deliveryCapacity,
-          requiresConfig: a.requiresConfig
+          requiresConfig: a.requiresConfig,
+          healthDimensions: authorizedAddonsRegistry.getAddonDimensions(a)
         };
       }),
       syncedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -83989,17 +85801,36 @@ ${s.name?.split("\n")[1] || "1080p"}`,
     return res.json({ success: true, message: "Circuit breakers reiniciados com sucesso", resetAt: (/* @__PURE__ */ new Date()).toISOString() });
   });
   app2.get("/api/admin/providers/proxy-diagnostics", requireAdmin, metadataProxyDiagnosticsHandler);
-  app2.get("/api/admin/providers/health", requireAdmin, (_req, res) => {
-    const all = authorizedAddonsRegistry.getAllAddons();
+  app2.get("/api/admin/providers/health", requireAdmin, async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    await authorizedAddonsRegistry.loadPersistedConfig().catch(() => {
+    });
+    const all = authorizedAddonsRegistry.getAllAddons().map((a) => {
+      const dimensions = authorizedAddonsRegistry.getAddonDimensions(a);
+      return {
+        ...a,
+        healthDimensions: dimensions,
+        circuitBreakerOpen: authorizedAddonsRegistry.isCircuitBreakerOpen(a.id),
+        rateLimited: authorizedAddonsRegistry.isRateLimited(a.id) || a.healthState === "RATE_LIMITED",
+        statusSource: dimensions.measured ? "live_measured" : "factory_default"
+      };
+    });
     const summary = {
       total: all.length,
+      measured: all.filter((a) => a.healthDimensions.measured).length,
+      manifestValid: all.filter((a) => a.healthDimensions.manifestValid).length,
+      streamEndpointOperational: all.filter((a) => a.healthDimensions.streamEndpointReachable === true).length,
       operational: all.filter((a) => a.healthState === "STREAM_ENDPOINT_OPERATIONAL").length,
-      circuitBreakerOpen: all.filter((a) => authorizedAddonsRegistry.isCircuitBreakerOpen(a.id)).length,
-      rateLimited: all.filter((a) => a.healthState === "RATE_LIMITED").length
+      playbackConfirmed: all.filter((a) => a.healthDimensions.playbackConfirmedCount > 0).length,
+      metadataOnly: all.filter((a) => a.deliveryCapacity === "METADATA_ONLY").length,
+      configurationRequired: all.filter((a) => a.requiresConfig || a.healthState === "CONFIGURATION_REQUIRED").length,
+      circuitBreakerOpen: all.filter((a) => a.circuitBreakerOpen).length,
+      rateLimited: all.filter((a) => a.rateLimited).length
     };
-    return res.json({ providers: all, summary });
+    return res.json({ providers: all, summary, checkedAt: (/* @__PURE__ */ new Date()).toISOString() });
   });
   app2.post("/api/admin/providers/test", requireAdmin, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     const { id } = req.body || {};
     if (!id || typeof id !== "string") {
       return res.status(400).json({ error: "Campo 'id' do provedor \xE9 obrigat\xF3rio" });
@@ -84008,39 +85839,218 @@ ${s.name?.split("\n")[1] || "1080p"}`,
     if (!addon) {
       return res.status(404).json({ error: "Provedor n\xE3o encontrado" });
     }
+    const isMetadataOnly = addon.deliveryCapacity === "METADATA_ONLY" || !addon.supportedResources.includes("stream");
+    if (addon.requiresConfig && !addon.baseUrl.includes("/stremio/") && addon.healthState === "CONFIGURATION_REQUIRED") {
+      const dims = {
+        measured: true,
+        manifestReachable: false,
+        manifestValid: false,
+        streamEndpointReachable: null,
+        candidatesReturned: 0,
+        technicallyCompatibleCount: 0,
+        playbackConfirmedCount: 0,
+        lastErrorCategory: "HTTP_AUTH",
+        lastErrorMessage: "Requer chave de API ou URL de inst\xE2ncia configurada externamente"
+      };
+      authorizedAddonsRegistry.updateAddonHealth(id, "CONFIGURATION_REQUIRED", "NOT_TESTED", false, dims);
+      return res.json({ id, success: false, healthState: "CONFIGURATION_REQUIRED", dimensions: dims });
+    }
+    const isInternal = addon.baseUrl.startsWith("/");
+    const baseClean = addon.baseUrl.replace(/\/+$/, "");
+    const manifestUrl = isInternal ? `http://127.0.0.1:${process.env.PORT || 4e3}${baseClean}/manifest.json` : `${baseClean}/manifest.json`;
+    const fetchEndpointSafely = async (target, timeoutMs = 5e3) => {
+      if (isInternal) {
+        const resp2 = await fetch(target, { signal: AbortSignal.timeout(timeoutMs), headers: { Accept: "application/json" } });
+        const ct2 = resp2.headers.get("content-type") || "";
+        const text3 = await resp2.text();
+        return { ok: resp2.ok, status: resp2.status, contentType: ct2, retryAfter: resp2.headers.get("retry-after"), text: text3 };
+      }
+      const resp = await publicHttpGet(target, { timeoutMs, headers: { Accept: "application/json", "Accept-Encoding": "identity" } });
+      const ct = resp.headers.get("content-type") || "";
+      const text2 = await resp.text(512 * 1024);
+      return { ok: resp.ok, status: resp.status, contentType: ct, retryAfter: resp.headers.get("retry-after"), text: text2 };
+    };
+    const startTime = Date.now();
+    let manifestValidated = false;
     try {
-      const isInternal = addon.baseUrl.startsWith("/");
-      const targetUrl = isInternal ? `http://127.0.0.1:${process.env.PORT || 4e3}${addon.baseUrl}/manifest.json` : `${addon.baseUrl}/manifest.json`;
-      const startTime = Date.now();
-      const testRes = await fetch(targetUrl, { signal: AbortSignal.timeout(5e3) });
-      const latencyMs = Date.now() - startTime;
-      if (!testRes.ok) {
-        authorizedAddonsRegistry.updateAddonHealth(id, "MANIFEST_UNREACHABLE", void 0, true);
+      const manifestResp = await fetchEndpointSafely(manifestUrl, 5e3);
+      const manifestLatencyMs = Date.now() - startTime;
+      if (!manifestResp.ok) {
+        const retryAfterMs = manifestResp.status === 429 ? parseRetryAfterMs(manifestResp.retryAfter) : void 0;
+        const healthState = manifestResp.status === 429 ? "RATE_LIMITED" : manifestResp.status === 401 || manifestResp.status === 403 ? "AUTH_REQUIRED" : "MANIFEST_UNREACHABLE";
+        const dims2 = {
+          measured: true,
+          manifestReachable: manifestResp.status < 500,
+          manifestValid: false,
+          streamEndpointReachable: isMetadataOnly ? null : false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: manifestResp.status,
+          retryAfterMs,
+          latencyMs: manifestLatencyMs,
+          lastErrorCategory: healthState === "RATE_LIMITED" ? "HTTP_RATE_LIMITED" : healthState === "AUTH_REQUIRED" ? "HTTP_AUTH" : "HTTP_SERVER_ERROR",
+          lastErrorMessage: `Manifesto retornou HTTP ${manifestResp.status}`
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, healthState, void 0, manifestResp.status >= 500 || manifestResp.status === 429, dims2);
+        return res.json({ id, success: false, healthState, latencyMs: manifestLatencyMs, status: manifestResp.status, dimensions: dims2 });
+      }
+      let manifest = null;
+      try {
+        manifest = JSON.parse(manifestResp.text);
+      } catch {
+        manifest = null;
+      }
+      const manifestValid = Boolean(manifest && typeof manifest === "object" && typeof manifest.id === "string" && typeof manifest.name === "string" && Array.isArray(manifest.resources));
+      if (!manifestValid) {
+        const dims2 = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: false,
+          streamEndpointReachable: isMetadataOnly ? null : false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: manifestResp.status,
+          latencyMs: manifestLatencyMs,
+          lastErrorCategory: "MIME_INVALID",
+          lastErrorMessage: "Manifesto JSON inv\xE1lido ou fora do esquema Stremio"
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, "MANIFEST_UNREACHABLE", void 0, true, dims2);
+        return res.json({ id, success: false, healthState: "MANIFEST_UNREACHABLE", latencyMs: manifestLatencyMs, dimensions: dims2 });
+      }
+      manifestValidated = true;
+      const manifestHasStream = manifest.resources.some((r) => r === "stream" || r && typeof r === "object" && r.name === "stream");
+      if (isMetadataOnly || !manifestHasStream) {
+        const dims2 = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: true,
+          streamEndpointReachable: null,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: manifestResp.status,
+          latencyMs: manifestLatencyMs
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, "MANIFEST_VALID", "METADATA_ONLY", false, dims2);
+        return res.json({
+          id,
+          success: true,
+          healthState: "MANIFEST_VALID",
+          deliveryCapacity: "METADATA_ONLY",
+          latencyMs: manifestLatencyMs,
+          manifest: { id: manifest.id, name: manifest.name, version: manifest.version },
+          dimensions: dims2
+        });
+      }
+      const probeType = addon.supportedTypes.includes("movie") ? "movie" : "series";
+      const probeId = probeType === "movie" ? isInternal && id !== "zapitv-show-subtitle-pt-br" && id !== "zapitv-mico-leao-dublado" ? "tt2285752" : "tt0050083" : "tt0903747:1:1";
+      const streamUrl = isInternal ? `http://127.0.0.1:${process.env.PORT || 4e3}${baseClean}/stream/${probeType}/${encodeURIComponent(probeId)}.json` : `${baseClean}/stream/${probeType}/${encodeURIComponent(probeId)}.json`;
+      const streamResp = await fetchEndpointSafely(streamUrl, 5e3);
+      const totalLatencyMs = Date.now() - startTime;
+      if (!streamResp.ok) {
+        const retryAfterMs = streamResp.status === 429 ? parseRetryAfterMs(streamResp.retryAfter) : void 0;
+        const healthState = streamResp.status === 429 ? "RATE_LIMITED" : streamResp.status === 401 || streamResp.status === 403 ? "AUTH_REQUIRED" : "STREAM_ENDPOINT_UNREACHABLE";
+        const dims2 = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: true,
+          streamEndpointReachable: false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: 0,
+          httpStatus: streamResp.status,
+          retryAfterMs,
+          latencyMs: totalLatencyMs,
+          lastErrorCategory: healthState === "RATE_LIMITED" ? "HTTP_RATE_LIMITED" : healthState === "AUTH_REQUIRED" ? "HTTP_AUTH" : "HTTP_SERVER_ERROR",
+          lastErrorMessage: `Endpoint de stream retornou HTTP ${streamResp.status}`
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, healthState, void 0, streamResp.status >= 500 || streamResp.status === 429, dims2);
+        return res.json({ id, success: false, healthState, latencyMs: totalLatencyMs, status: streamResp.status, dimensions: dims2 });
+      }
+      let streamPayload = null;
+      const streamCt = String(streamResp.contentType || "").toLowerCase();
+      const rawStreamText = String(streamResp.text || "").trim();
+      const streamLooksHtml = streamCt.includes("text/html") || streamCt.includes("application/xhtml") || rawStreamText.toLowerCase().startsWith("<!doctype html") || rawStreamText.toLowerCase().startsWith("<html");
+      if (!streamLooksHtml) {
+        try {
+          streamPayload = JSON.parse(rawStreamText);
+        } catch {
+          streamPayload = null;
+        }
+      }
+      if (streamLooksHtml || !streamPayload || typeof streamPayload !== "object" || !Array.isArray(streamPayload.streams)) {
+        const dims2 = {
+          measured: true,
+          manifestReachable: true,
+          manifestValid: true,
+          streamEndpointReachable: false,
+          candidatesReturned: 0,
+          technicallyCompatibleCount: 0,
+          playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+          httpStatus: streamResp.status,
+          latencyMs: totalLatencyMs,
+          lastErrorCategory: "MIME_INVALID",
+          lastErrorMessage: streamLooksHtml ? "Endpoint /stream retornou HTML em HTTP 200 (falso positivo bloqueado)" : "Endpoint /stream retornou payload JSON inv\xE1lido ou sem array streams"
+        };
+        authorizedAddonsRegistry.updateAddonHealth(id, "STREAM_ENDPOINT_UNREACHABLE", void 0, true, dims2);
         return res.json({
           id,
           success: false,
-          healthState: "MANIFEST_UNREACHABLE",
-          latencyMs,
-          status: testRes.status
+          healthState: "STREAM_ENDPOINT_UNREACHABLE",
+          latencyMs: totalLatencyMs,
+          status: streamResp.status,
+          error: dims2.lastErrorMessage,
+          dimensions: dims2
         });
       }
-      const manifest = await testRes.json();
-      authorizedAddonsRegistry.updateAddonHealth(id, "STREAM_ENDPOINT_OPERATIONAL", "DIRECT_HTTP_AVAILABLE", false);
+      const streams = streamPayload.streams;
+      const hasDirectHttp = streams.some((s) => typeof s?.url === "string" && /^https?:\/\//i.test(s.url) && !s.url.includes("127.0.0.1:11470"));
+      const hasTorrent = streams.some((s) => Boolean(s?.infoHash) || typeof s?.url === "string" && s.url.startsWith("magnet:"));
+      const technicallyCompatibleCount = streams.filter(
+        (s) => typeof s?.url === "string" && /^https?:\/\//i.test(s.url) && !s.url.includes("127.0.0.1:11470") && !/\.html?(?:\?|$)/i.test(s.url)
+      ).length;
+      const nextCapacity = hasDirectHttp ? "DIRECT_HTTP_AVAILABLE" : hasTorrent ? "TORRENT_ONLY" : addon.deliveryCapacity === "TORRENT_ONLY" ? "TORRENT_ONLY" : "NO_RESULT_FOR_TEST";
+      const dims = {
+        measured: true,
+        manifestReachable: true,
+        manifestValid: true,
+        streamEndpointReachable: true,
+        candidatesReturned: streams.length,
+        technicallyCompatibleCount,
+        playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+        httpStatus: streamResp.status,
+        latencyMs: totalLatencyMs
+      };
+      authorizedAddonsRegistry.updateAddonHealth(id, "STREAM_ENDPOINT_OPERATIONAL", nextCapacity, false, dims);
       return res.json({
         id,
         success: true,
         healthState: "STREAM_ENDPOINT_OPERATIONAL",
-        latencyMs,
-        manifest: { id: manifest.id, name: manifest.name, version: manifest.version }
+        deliveryCapacity: nextCapacity,
+        latencyMs: totalLatencyMs,
+        manifest: { id: manifest.id, name: manifest.name, version: manifest.version },
+        dimensions: dims
       });
     } catch (err) {
-      authorizedAddonsRegistry.updateAddonHealth(id, "TIMEOUT", void 0, true);
-      return res.json({
-        id,
-        success: false,
-        healthState: "TIMEOUT",
-        error: err?.message
-      });
+      const msg = String(err?.message || "Erro de rede");
+      const isTimeout = err?.name === "AbortError" || err?.name === "TimeoutError" || /timeout|timed out/i.test(msg);
+      const healthState = isTimeout ? "TIMEOUT" : manifestValidated ? "STREAM_ENDPOINT_UNREACHABLE" : "MANIFEST_UNREACHABLE";
+      const dims = {
+        measured: true,
+        manifestReachable: manifestValidated,
+        manifestValid: manifestValidated,
+        streamEndpointReachable: isMetadataOnly ? null : false,
+        candidatesReturned: 0,
+        technicallyCompatibleCount: 0,
+        playbackConfirmedCount: addon.healthDimensions?.playbackConfirmedCount || 0,
+        latencyMs: Date.now() - startTime,
+        lastErrorCategory: isTimeout ? "TIMEOUT" : /enotfound|dns/i.test(msg) ? "DNS_FAILURE" : "TRANSIENT_NETWORK",
+        lastErrorMessage: msg
+      };
+      authorizedAddonsRegistry.updateAddonHealth(id, healthState, void 0, true, dims);
+      return res.json({ id, success: false, healthState, error: msg, dimensions: dims });
     }
   });
   const streamValidationServerCache = /* @__PURE__ */ new Map();
@@ -84161,25 +86171,27 @@ ${s.name?.split("\n")[1] || "1080p"}`,
           reason: "Redirecionamento para dom\xEDnio ParkLogic / Estacionado"
         });
       }
-      if (status === 403 || status === 405) {
+      if (status === 405) {
         const result2 = {
           valid: true,
           provisional: true,
           status,
           url: targetUrl,
           finalUrl,
-          reason: `Fonte aceita provisoriamente (Status HTTP ${status} n\xE3o impede reprodu\xE7\xE3o no navegador)`
+          reason: `Fonte aceita provisoriamente (Status HTTP 405 em sonda Range n\xE3o impede reprodu\xE7\xE3o no navegador)`
         };
         cacheStreamValidation(cacheKey, result2);
         return res.json(result2);
       }
       if (status >= 400 && status !== 416) {
+        const failureCategory = status === 401 || status === 403 ? "HTTP_AUTH" : status === 404 || status === 410 ? "HTTP_NOT_FOUND" : status === 415 ? "HTTP_UNSUPPORTED_MEDIA" : status === 429 ? "HTTP_RATE_LIMITED" : status >= 500 ? "HTTP_SERVER_ERROR" : "ORIGIN_UNAVAILABLE";
         const result2 = {
           valid: false,
           status,
+          failureCategory,
           url: targetUrl,
           finalUrl,
-          reason: `Erro HTTP ${status} retornado pelo servidor`
+          reason: `Erro HTTP ${status} retornado pelo servidor (${failureCategory})`
         };
         cacheStreamValidation(cacheKey, result2);
         return res.json(result2);
@@ -84187,6 +86199,8 @@ ${s.name?.split("\n")[1] || "1080p"}`,
       const buffer = await response2.arrayBuffer();
       const text2 = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
       const lowerText = text2.toLowerCase();
+      const acceptRanges = (response2.headers.get("accept-ranges") || "").toLowerCase();
+      const supportsRange = status === 206 || acceptRanges.includes("bytes");
       const PARKING_SIGNATURES = [
         "this page has been created by parklogic",
         "parklogic.com",
@@ -84205,6 +86219,7 @@ ${s.name?.split("\n")[1] || "1080p"}`,
           return res.json({
             valid: false,
             isParked: true,
+            failureCategory: "SECURITY_BLOCKED",
             status,
             url: targetUrl,
             finalUrl,
@@ -84212,26 +86227,33 @@ ${s.name?.split("\n")[1] || "1080p"}`,
           });
         }
       }
+      const bodyLooksLikeHtml = contentType.includes("text/html") || contentType.includes("application/xhtml") || lowerText.trimStart().startsWith("<!doctype html") || lowerText.trimStart().startsWith("<html");
+      if (bodyLooksLikeHtml) {
+        const result2 = {
+          valid: false,
+          isManifestValid: false,
+          failureCategory: "MIME_INVALID",
+          status,
+          url: targetUrl,
+          finalUrl,
+          contentType,
+          reason: "Resposta HTML recebida em vez de m\xEDdia reproduz\xEDvel (HLS/MP4/WebM)."
+        };
+        cacheStreamValidation(cacheKey, result2);
+        return res.json(result2);
+      }
       const isHls = expectedType === "hls" || probeUrl.includes(".m3u8") || contentType.includes("mpegurl");
       if (isHls) {
-        if (contentType.includes("text/html") && !text2.includes("#EXTM3U")) {
-          return res.json({
-            valid: false,
-            isManifestValid: false,
-            status,
-            url: targetUrl,
-            finalUrl,
-            reason: "Resposta HTML recebida quando se esperava manifesto HLS (.m3u8)"
-          });
-        }
         const hasValidM3uHeader = text2.trimStart().startsWith("#EXTM3U");
-        if (!hasValidM3uHeader && !contentType.includes("octet-stream") && !contentType.includes("video/")) {
+        if (!hasValidM3uHeader) {
           return res.json({
             valid: false,
             isManifestValid: false,
+            failureCategory: "MIME_INVALID",
             status,
             url: targetUrl,
             finalUrl,
+            contentType,
             reason: "Manifesto HLS inv\xE1lido (cabe\xE7alho #EXTM3U ausente)"
           });
         }
@@ -84241,18 +86263,9 @@ ${s.name?.split("\n")[1] || "1080p"}`,
           url: targetUrl,
           finalUrl,
           contentType,
-          isManifestValid: true
-        };
-        cacheStreamValidation(cacheKey, result2);
-        return res.json(result2);
-      }
-      if (contentType.includes("text/html")) {
-        const result2 = {
-          valid: false,
-          status,
-          url: targetUrl,
-          finalUrl,
-          reason: "Resposta HTML recebida. Rejeitado: Apenas transmiss\xF5es nativas diretas de v\xEDdeo (HLS/MP4/WebM) s\xE3o autorizadas. Players externos com an\xFAncios ou iframes s\xE3o proibidos."
+          supportsRange,
+          isManifestValid: true,
+          bodySnippet: text2.slice(0, 2048)
         };
         cacheStreamValidation(cacheKey, result2);
         return res.json(result2);
@@ -84262,7 +86275,8 @@ ${s.name?.split("\n")[1] || "1080p"}`,
         status,
         url: targetUrl,
         finalUrl,
-        contentType
+        contentType,
+        supportsRange
       };
       cacheStreamValidation(cacheKey, result);
       return res.json(result);
@@ -84437,11 +86451,27 @@ ${s.name?.split("\n")[1] || "1080p"}`,
   app2.get("/api/catalog/diagnostic", requireAdmin, (_req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "no-store");
+    const addons = authorizedAddonsRegistry.getAllAddons();
+    const proxyDiag = getMetadataProxyDiagnostics();
     return res.status(200).json({
       status: "ok",
+      engine: "ZapiTV Smart Stream Engine",
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       message: "Painel de Diagn\xF3stico do Cat\xE1logo operacional.",
-      authorizedAdmin: res.locals.actorUid || _req.user?.email || "admin"
+      authorizedAdmin: res.locals.actorUid || _req.user?.email || "admin",
+      providersSummary: {
+        configured: addons.length,
+        enabled: addons.filter((a) => a.healthState !== "DISABLED" && a.deliveryCapacity !== "METADATA_ONLY").length,
+        measured: addons.filter((a) => authorizedAddonsRegistry.getAddonDimensions(a).measured).length,
+        metadataOnly: addons.filter((a) => a.deliveryCapacity === "METADATA_ONLY").length,
+        requiresConfig: addons.filter((a) => a.requiresConfig).length,
+        circuitBreakersOpen: addons.filter((a) => authorizedAddonsRegistry.isCircuitBreakerOpen(a.id)).length,
+        rateLimited: addons.filter((a) => authorizedAddonsRegistry.isRateLimited(a.id) || a.healthState === "RATE_LIMITED").length
+      },
+      proxySummary: {
+        recordedEvents: proxyDiag.events.length,
+        droppedEvents: proxyDiag.dropped
+      }
     });
   });
   app2.post("/api/catalog/diagnostic/clean-cache", requireAdmin, (_req, res) => {
