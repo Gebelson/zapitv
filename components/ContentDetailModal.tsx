@@ -20,6 +20,7 @@ import { streamValidator } from '../src/core/providers/streamValidator';
 import { similarTitlesService } from '../src/core/recommendations/similarTitlesService';
 import { userPreferenceStore } from '../src/core/recommendations/userPreferenceStore';
 import { episodeAvailabilityService } from '../src/core/episodes/episodeAvailabilityService';
+import { EpisodeLoadingGuard, buildEpisodeOwnerKey } from '../src/core/episodes/episodeLoadingGuard';
 import { animeSeasonMappingService } from '../src/core/anime/animeSeasonMappingService';
 import { seriesSeasonMappingService } from '../src/core/series/seriesSeasonMappingService';
 import { sourceVerificationService, VerificationState, MSG_INCONCLUSIVE, MSG_UNAVAILABLE } from '../src/core/providers/sourceVerificationService';
@@ -328,11 +329,20 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   const loadedEpisodesSeasonRef = useRef<number | null>(
     episodes.length > 0 ? currentSeason : null
   );
+  const episodeGuardRef = useRef<EpisodeLoadingGuard>(
+    new EpisodeLoadingGuard(
+      episodes.length > 0
+        ? { itemKey: buildEpisodeOwnerKey(initialItem), season: currentSeason }
+        : null
+    )
+  );
+  const metadataRequestIdRef = useRef<number>(0);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(false);
   const [retryEpisodeTrigger, setRetryEpisodeTrigger] = useState(0);
 
   const handleSeasonChange = useCallback((nextSeason: number) => {
     if (nextSeason === currentSeason) return;
+    episodeGuardRef.current.invalidate();
     loadedEpisodesSeasonRef.current = null;
     setEpisodes([]);
     setIsLoadingEpisodes(true);
@@ -363,7 +373,8 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
 
   // Referência perfeitamente estável do objeto item passado ao player para eliminar loops e re-renderizações desnecessárias
   const stablePlayerItem = useMemo(() => {
-    if (episodes && episodes.length > 0 && loadedEpisodesSeasonRef.current === currentSeason) {
+    const owner = { itemKey: buildEpisodeOwnerKey(item), season: currentSeason };
+    if (episodes && episodes.length > 0 && episodeGuardRef.current.hasLoaded(owner)) {
       return {
         ...item,
         seasonsCount: Math.max(item.seasonsCount || 1, totalSeasons),
@@ -683,6 +694,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   useEffect(() => {
     let active = true;
     const currentItem = item;
+    const metaReqId = ++metadataRequestIdRef.current;
     const fetchMetadata = async () => {
       try {
         let details: any = null;
@@ -715,7 +727,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))
         ]);
 
-        if (active && details && details.item && canonicalIdentityService.isSameWork(currentItem, details.item)) {
+        if (active && metadataRequestIdRef.current === metaReqId && details && details.item && canonicalIdentityService.isSameWork(currentItem, details.item)) {
           const animeMapped = animeSeasonMappingService.resolveAnimeTmdbIdentity(currentItem);
           setItem(prev => ({
             ...prev,
@@ -728,24 +740,22 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           }));
           if (details.seasons && details.seasons.length > 0) {
             const validSeasons = episodeAvailabilityService.getAvailableSeasons(details.seasons, details.seasonsCount);
-            setAvailableSeasons(validSeasons);
-            setTotalSeasons(validSeasons.length);
-            if (!validSeasons.includes(currentSeason)) {
+            if (validSeasons.length > 0) {
+              setAvailableSeasons(validSeasons);
+              setTotalSeasons(validSeasons.length);
               const defaultSeason = (animeMapped?.defaultSeason && validSeasons.includes(animeMapped.defaultSeason))
                 ? animeMapped.defaultSeason
                 : (validSeasons[0] || 1);
-              setCurrentSeason(defaultSeason);
+              setCurrentSeason(prev => (validSeasons.includes(prev) ? prev : defaultSeason));
             }
           } else if (details.seasonsCount && details.seasonsCount > 1) {
             setTotalSeasons(details.seasonsCount);
             const countSeasons = Array.from({ length: details.seasonsCount }, (_, i) => i + 1);
             setAvailableSeasons(countSeasons);
-            if (!countSeasons.includes(currentSeason)) {
-              const defaultSeason = (animeMapped?.defaultSeason && countSeasons.includes(animeMapped.defaultSeason))
-                ? animeMapped.defaultSeason
-                : (countSeasons[0] || 1);
-              setCurrentSeason(defaultSeason);
-            }
+            const defaultSeason = (animeMapped?.defaultSeason && countSeasons.includes(animeMapped.defaultSeason))
+              ? animeMapped.defaultSeason
+              : (countSeasons[0] || 1);
+            setCurrentSeason(prev => (countSeasons.includes(prev) ? prev : defaultSeason));
           }
         }
       } catch (err) {
@@ -782,8 +792,10 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   useEffect(() => {
     if (!hasEpisodes) return;
     let active = true;
+    const owner = { itemKey: buildEpisodeOwnerKey(item), season: currentSeason };
+    const reqToken = episodeGuardRef.current.beginRequest(owner);
     const fetchEpisodes = async () => {
-      if (loadedEpisodesSeasonRef.current !== currentSeason) {
+      if (!episodeGuardRef.current.hasLoaded(owner)) {
         setIsLoadingEpisodes(true);
       }
       try {
@@ -823,7 +835,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 8000))
         ]);
 
-        if (active) {
+        if (active && episodeGuardRef.current.isCurrent(reqToken)) {
           // 1. Filtragem rigorosa por Data de Estreia Oficial (sem descartar episódios reais lançados)
           const airedEps = episodeAvailabilityService.filterAiredEpisodes(rawEps, {
             seriesYear: item.year,
@@ -831,16 +843,18 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           });
 
           if (airedEps.length > 0) {
+            episodeGuardRef.current.markLoaded(reqToken);
             loadedEpisodesSeasonRef.current = currentSeason;
             setEpisodes(uniqueEpisodes(airedEps));
           } else if (rawEps.length === 0) {
-            // Preserva episódios em caso de erro temporário SOMENTE se pertencerem à mesma temporada ativa
-            if (loadedEpisodesSeasonRef.current === currentSeason) {
+            // Preserva episódios em caso de erro temporário SOMENTE se pertencerem à mesma obra E temporada ativa
+            if (episodeGuardRef.current.shouldPreservePreviousOnError(reqToken)) {
               setEpisodes(prev => prev.length > 0 ? prev : []);
             } else {
               setEpisodes([]);
             }
           } else {
+            episodeGuardRef.current.markLoaded(reqToken);
             loadedEpisodesSeasonRef.current = currentSeason;
             setEpisodes([]);
           }
@@ -850,7 +864,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           // Mantém integridade total dos metadados independente do status de streams individuais
           (async () => {
             for (const ep of airedEps) {
-              if (!active) break;
+              if (!active || !episodeGuardRef.current.isCurrent(reqToken)) break;
               const cached = episodeAvailabilityService.getCachedAvailability(item.id, currentSeason, ep.number);
               if (cached.checked) continue;
 
@@ -865,15 +879,15 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
         }
       } catch (e) {
         console.warn('Erro ao carregar episódios:', e);
-        if (active) {
-          if (loadedEpisodesSeasonRef.current === currentSeason) {
+        if (active && episodeGuardRef.current.isCurrent(reqToken)) {
+          if (episodeGuardRef.current.shouldPreservePreviousOnError(reqToken)) {
             setEpisodes(prev => prev.length > 0 ? prev : []);
           } else {
             setEpisodes([]);
           }
         }
       } finally {
-        if (active) {
+        if (active && episodeGuardRef.current.isCurrent(reqToken)) {
           setIsLoadingEpisodes(false);
         }
       }
@@ -1217,7 +1231,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     const curEpisode = Number(currentEpisodeParams?.episode ?? 1);
 
     // Fallback: se episodes ainda estiver vazio (ex: carregando TMDB), utiliza item.episodes se existir
-    const rawCurrentEps = (episodes && episodes.length > 0)
+    const ownerHasLoadedCurSeason = episodeGuardRef.current.hasLoaded({
+      itemKey: buildEpisodeOwnerKey(item),
+      season: curSeason
+    });
+    const rawCurrentEps = (episodes && episodes.length > 0 && ownerHasLoadedCurSeason)
       ? episodes
       : (item.episodes && item.episodes.length > 0
           ? item.episodes.filter((e: any) => Number(e.season ?? 1) === curSeason)
@@ -1238,16 +1256,17 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
       curEpisode,
       rawCurrentEps as any[],
       availableSeasons,
-      nextSeasonEps
+      nextSeasonEps,
+      item
     );
-  }, [hasEpisodes, currentEpisodeParams, currentSeason, episodes, availableSeasons, item.episodes]);
+  }, [hasEpisodes, currentEpisodeParams, currentSeason, episodes, availableSeasons, item]);
 
   const hasNextEpisode = Boolean(nextEpisodeInfo);
 
   const handleNextEpisode = () => {
     if (!hasEpisodes || isLoadingStreams || !nextEpisodeInfo) return;
     if (nextEpisodeInfo.season !== currentSeason) {
-      setCurrentSeason(nextEpisodeInfo.season);
+      handleSeasonChange(nextEpisodeInfo.season);
     }
     if (watchPartyService.isConnected && (watchPartyService.isHost() || watchPartyService.canLocalControl('canChangeEpisode'))) {
       watchPartyService.changeEpisode(nextEpisodeInfo.season, nextEpisodeInfo.episode);
@@ -1283,6 +1302,24 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           if (onSelectContent) {
             onSelectContent(similar);
           } else {
+            metadataRequestIdRef.current++;
+            episodeGuardRef.current.invalidate();
+            loadedEpisodesSeasonRef.current = null;
+            const simCont = storageService.getPlaybackContinuity(similar);
+            const simAnimeMap = animeSeasonMappingService.resolveAnimeTmdbIdentity(similar);
+            const simPresSeasons = seriesSeasonMappingService.getPresentationSeasonsCount(similar);
+            const simSeasonsCount = Math.max(
+              1,
+              simPresSeasons > 1 ? simPresSeasons : (simAnimeMap?.seasonsCount || similar.seasonsCount || 1)
+            );
+            const simSeason = (simCont.hasStarted && simCont.season)
+              ? simCont.season
+              : (simAnimeMap?.defaultSeason || 1);
+            setEpisodes([]);
+            setIsLoadingEpisodes(similar.mediaFormat !== 'movie' && (similar.type === ContentType.SERIES || similar.type === ContentType.ANIME));
+            setTotalSeasons(simSeasonsCount);
+            setAvailableSeasons(Array.from({ length: simSeasonsCount }, (_, i) => i + 1));
+            setCurrentSeason(simSeason);
             setItem(similar);
           }
         }}

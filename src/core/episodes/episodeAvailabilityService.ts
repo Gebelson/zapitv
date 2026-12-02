@@ -5,6 +5,23 @@ import { tmdbService } from '../tmdb/tmdbClient';
 import { VERIFIED_OPEN_ITEMS } from '../catalog/verifiedCatalog';
 import { isGenericEpisodeTitle, resolveCanonicalEpisodeCoordinates } from '../anime/animeSeasonNormalizer';
 
+export type SeasonLifecycleStatus =
+  | 'nonexistent'
+  | 'announced'
+  | 'airing'
+  | 'published'
+  | 'incomplete_metadata'
+  | 'provider_error'
+  | 'published_no_sources';
+
+export interface SeasonStatusAssessment {
+  status: SeasonLifecycleStatus;
+  shouldHideSeason: boolean;
+  airedEpisodesCount: number;
+  upcomingEpisodesCount: number;
+  reason: string;
+}
+
 export interface EpisodeItem {
   id: string;
   number: number;
@@ -479,13 +496,11 @@ export class EpisodeAvailabilityService {
       const now = new Date();
       const todayNumber = now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
 
-      const validSeasons = rawSeasons.filter(s => {
-        // Ignora especiais (Temporada 0) por padrão
-        if (s.season_number <= 0) return false;
-        // Ignora temporadas sem nenhum episódio informado
-        if (typeof s.episode_count === 'number' && s.episode_count <= 0) return false;
+      const regularSeasons = rawSeasons.filter(s => s && Number.isInteger(Number(s.season_number)) && Number(s.season_number) > 0);
+      let hasExplicitFutureRegularSeason = false;
 
-        // Se tem data de lançamento, valida se não é futura
+      const validSeasons = regularSeasons.filter(s => {
+        // Se tem data de lançamento, verifica primeiro se é futura (mesmo quando episode_count === 0)
         if (s.air_date) {
           const match = s.air_date.match(/^(\d{4})-(\d{2})-(\d{2})/);
           if (match) {
@@ -493,19 +508,155 @@ export class EpisodeAvailabilityService {
             const m = parseInt(match[2], 10);
             const d = parseInt(match[3], 10);
             const sDateNum = y * 10000 + m * 100 + d;
-            if (sDateNum > todayNumber) return false;
+            if (sDateNum > todayNumber) {
+              hasExplicitFutureRegularSeason = true;
+              return false;
+            }
           }
         }
+        // Ignora temporadas sem nenhum episódio informado
+        if (typeof s.episode_count === 'number' && s.episode_count <= 0) return false;
         return true;
-      }).map(s => s.season_number).sort((a, b) => a - b);
+      }).map(s => Number(s.season_number)).sort((a, b) => a - b);
 
       if (validSeasons.length > 0) {
         return Array.from(new Set(validSeasons));
+      }
+
+      // Se o provedor listou explicitamente temporadas regulares, mas TODAS ainda são futuras,
+      // nunca fabricar temporadas artificiais [1..N] como se já estivessem publicadas.
+      if (hasExplicitFutureRegularSeason) {
+        return [];
       }
     }
 
     const count = Math.max(1, fallbackCount);
     return Array.from({ length: count }, (_, i) => i + 1);
+  }
+
+  /**
+   * Classifica explicitamente o estado do ciclo de vida de uma temporada sem nunca
+   * ocultar temporadas confirmadas apenas por ausência temporária de fontes de vídeo.
+   */
+  public classifySeasonStatus(input: {
+    seasonNumber: number;
+    seasonMeta?: { season_number: number; air_date?: string; episode_count?: number };
+    rawEpisodes?: EpisodeItem[];
+    availableSeasons?: number[];
+    providerError?: boolean;
+    hasPlayableSources?: boolean;
+    now?: Date;
+  }): SeasonStatusAssessment {
+    const now = input.now || new Date();
+    const todayNumber = now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
+    const sNum = Number(input.seasonNumber);
+
+    const parseDateNum = (d?: string | null): number | null => {
+      if (!d || typeof d !== 'string') return null;
+      const m = d.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (!m) return null;
+      return parseInt(m[1], 10) * 10000 + parseInt(m[2], 10) * 100 + parseInt(m[3], 10);
+    };
+
+    const rawEps = Array.isArray(input.rawEpisodes) ? input.rawEpisodes : [];
+    const hasSeasonInList = Array.isArray(input.availableSeasons)
+      ? input.availableSeasons.includes(sNum)
+      : Boolean(input.seasonMeta);
+
+    if (!Number.isInteger(sNum) || sNum <= 0 || (!input.seasonMeta && !hasSeasonInList && rawEps.length === 0 && !input.providerError)) {
+      return {
+        status: 'nonexistent',
+        shouldHideSeason: true,
+        airedEpisodesCount: 0,
+        upcomingEpisodesCount: 0,
+        reason: `Temporada ${sNum} não consta nos metadados oficiais da obra.`
+      };
+    }
+
+    const seasonAirNum = parseDateNum(input.seasonMeta?.air_date);
+    if (seasonAirNum !== null && seasonAirNum > todayNumber) {
+      return {
+        status: 'announced',
+        shouldHideSeason: true,
+        airedEpisodesCount: 0,
+        upcomingEpisodesCount: Math.max(rawEps.length, input.seasonMeta?.episode_count || 0),
+        reason: `Temporada ${sNum} anunciada para ${input.seasonMeta?.air_date}, ainda não estreou.`
+      };
+    }
+
+    if (input.providerError && rawEps.length === 0) {
+      return {
+        status: 'provider_error',
+        shouldHideSeason: false,
+        airedEpisodesCount: 0,
+        upcomingEpisodesCount: 0,
+        reason: `Falha temporária ao consultar provedor para a Temporada ${sNum}; temporada confirmada preservada.`
+      };
+    }
+
+    let airedCount = 0;
+    let upcomingCount = 0;
+    for (const ep of rawEps) {
+      const epDateNum = parseDateNum(ep.airDate || ep.releaseDate);
+      if (epDateNum !== null && epDateNum > todayNumber) {
+        upcomingCount += 1;
+      } else if (epDateNum !== null && epDateNum <= todayNumber) {
+        airedCount += 1;
+      } else if (this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, { episodeTitle: ep.title, hasOfficialEvidence: Boolean(ep.title || ep.description) })) {
+        airedCount += 1;
+      } else {
+        upcomingCount += 1;
+      }
+    }
+
+    if (rawEps.length === 0) {
+      return {
+        status: 'incomplete_metadata',
+        shouldHideSeason: false,
+        airedEpisodesCount: 0,
+        upcomingEpisodesCount: 0,
+        reason: `Temporada ${sNum} confirmada, porém sem lista completa de episódios nos provedores.`
+      };
+    }
+
+    if (airedCount === 0 && upcomingCount > 0) {
+      return {
+        status: 'announced',
+        shouldHideSeason: true,
+        airedEpisodesCount: 0,
+        upcomingEpisodesCount: upcomingCount,
+        reason: `Todos os episódios cadastrados da Temporada ${sNum} têm estreia futura.`
+      };
+    }
+
+    if (input.hasPlayableSources === false) {
+      return {
+        status: 'published_no_sources',
+        shouldHideSeason: false,
+        airedEpisodesCount: airedCount,
+        upcomingEpisodesCount: upcomingCount,
+        reason: `Temporada ${sNum} publicada (${airedCount} ep(s)), atualmente sem fontes reproduzíveis disponíveis.`
+      };
+    }
+
+    const expectedTotal = input.seasonMeta?.episode_count || rawEps.length;
+    if (upcomingCount > 0 || (expectedTotal > airedCount && seasonAirNum !== null && (todayNumber - seasonAirNum) < 10000)) {
+      return {
+        status: 'airing',
+        shouldHideSeason: false,
+        airedEpisodesCount: airedCount,
+        upcomingEpisodesCount: upcomingCount > 0 ? upcomingCount : Math.max(0, expectedTotal - airedCount),
+        reason: `Temporada ${sNum} em lançamento progressivo (${airedCount} exibido(s)).`
+      };
+    }
+
+    return {
+      status: 'published',
+      shouldHideSeason: false,
+      airedEpisodesCount: airedCount,
+      upcomingEpisodesCount: 0,
+      reason: `Temporada ${sNum} completamente publicada (${airedCount} ep(s)).`
+    };
   }
 
   /**
@@ -517,7 +668,8 @@ export class EpisodeAvailabilityService {
     currentEpisode: number,
     currentSeasonEpisodes: EpisodeItem[],
     availableSeasons: number[],
-    nextSeasonEpisodes?: EpisodeItem[]
+    nextSeasonEpisodes?: EpisodeItem[],
+    seriesContext?: { id?: string; tmdbId?: string | number; imdbId?: string; title?: string }
   ): { season: number; episode: number; title: string } | null {
     const curSeasonNum = Number(currentSeason || 1);
     const curEpNum = Number(currentEpisode || 1);
@@ -589,7 +741,26 @@ export class EpisodeAvailabilityService {
 
       let epTitle = `Temporada ${nextSeason} • Episódio ${fallbackEp}`;
       if (nextSeason === 14 && fallbackEp === 1) {
-        epTitle = 'Space Babies';
+        const rawCtxId = seriesContext?.tmdbId ?? seriesContext?.id ?? '';
+        const ctxTmdb = rawCtxId ? String(rawCtxId).trim().replace(/^tmdb-?/i, '') : '';
+        const ctxImdb = (seriesContext?.imdbId || '').trim().toLowerCase();
+        const ctxTitle = (seriesContext?.title || '').trim().toLowerCase();
+        const isExplicitDoctorWho = seriesContext
+          ? (ctxTmdb === '57243' || ctxImdb === 'tt0436992' || /\bdoctor\s*who\b/i.test(ctxTitle))
+          : Array.isArray(currentSeasonEpisodes) && currentSeasonEpisodes.some(ep => {
+              const epId = String(ep?.id || '').toLowerCase();
+              const epName = String(ep?.title || '').toLowerCase();
+              return (
+                epId.includes('ep-57243-') ||
+                epId.includes('tt0436992') ||
+                epName.includes('the vanquishers') ||
+                epName.includes('the halloween apocalypse') ||
+                epName.includes('survivors of the flux')
+              );
+            });
+        if (isExplicitDoctorWho) {
+          epTitle = 'Space Babies';
+        }
       }
 
       return {

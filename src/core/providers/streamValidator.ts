@@ -480,16 +480,16 @@ class StreamValidator {
       return false;
     }
 
-    // 3. Temporada declarada explicitamente (ex: 'S01', 'T01', 'Season 1', 'Temporada 1')
+    // 3. Temporada declarada explicitamente (ex: 'S00', 'S01', 'T01', 'Season 0', 'Season 1', 'Temporada 1')
     // Não confunde com resoluções ou intervalos '01-12'
     const sMatches = Array.from(text.matchAll(/\b(?:season\s*|temporada\s*|sais(?:on)?\s*|s0*|t0*)(\d{1,2})\b(?!\s*-\s*\d)/gi));
     for (const m of sMatches) {
       const sFound = parseInt(m[1], 10);
-      if (sFound > 0 && sFound <= 50) {
+      if (sFound >= 0 && sFound <= 50) {
         if (sFound !== season) {
           // Se o stream já possui a tag exata SxxExx para o episódio requisitado (ex: S01E01 em animes com dupla numeração de franquia como S17),
           // não o rejeitamos por anotações secundárias de temporada em parênteses.
-          if (hasExactMatch) {
+          if (hasExactMatch && sFound > 0) {
             continue;
           }
           if (isDoctorWho && season >= 14 && sFound === mappedProdSeason) {
@@ -502,6 +502,14 @@ class StreamValidator {
           }
         }
       }
+    }
+
+    // 3.5. Rejeita explicitamente OVAs, OADs e especiais isolados quando a requisição é por episódio regular (season > 0)
+    // Restrito ao título/descrição do release (exclui urlPath/streamName para não colidir com servidores CDN ex: /sp01/)
+    const releaseMetaText = `${streamTitle} ${streamDesc}`;
+    if (season > 0 && !hasExactMatch && /\b(?:ova|oad|sp\s*\d+|special\s*\d+|especial\s*\d+)\b/i.test(releaseMetaText)) {
+      console.warn(`[StreamValidator] Stream de OVA/Especial rejeitado para episódio regular T${season}E${episode}: ${streamTitle}`);
+      return false;
     }
 
     // 4. Numerais romanos e subtítulos ordinais de temporadas (ex: 1st/2nd/3rd Season, 2ª/3ª Temporada, Clevatess II)
@@ -526,8 +534,20 @@ class StreamValidator {
       const fansubMatch = primaryLine.match(/(?:^|[^\d])\s-\s0*(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|1080p|720p|480p|2160p|web|mkv|mp4|$))/i);
       if (fansubMatch && !/\d+\s*-\s*\d+/.test(primaryLine.slice(Math.max(0, (fansubMatch.index || 0) - 4), (fansubMatch.index || 0) + fansubMatch[0].length + 4))) {
         const titleEp = parseInt(fansubMatch[1], 10);
-        const matchesRel = titleEp === episode;
         const matchesAbs = typeof absoluteEpisode === 'number' && titleEp === absoluteEpisode;
+        const romanBySeason: Record<number, string> = { 2: 'ii', 3: 'iii', 4: 'iv', 5: 'v' };
+        const hasExplicitMatchingSeasonTag =
+          new RegExp(`\\b(?:season|temporada|sais(?:on)?)\\s*0*${season}\\b`, 'i').test(primaryLine) ||
+          new RegExp(`\\b0*${season}(?:(?:st|nd|rd|th)\\s+season|[ªa°º]\\s*temporada)\\b`, 'i').test(primaryLine) ||
+          new RegExp(`\\b[st]0*${season}\\b`, 'i').test(primaryLine) ||
+          (romanBySeason[season] ? new RegExp(`\\b${romanBySeason[season]}\\b`, 'i').test(primaryLine) : false);
+
+        // Em temporadas > 1 com numeração absoluta distinta do relativo (ex: T2E01 = abs 25),
+        // um release fansub sem marcador de temporada ("Show - 01") refere-se à T1E01 e DEVE ser rejeitado!
+        const requiresSeasonQualificationForRelative =
+          season > 1 && typeof absoluteEpisode === 'number' && absoluteEpisode !== episode;
+        const matchesRel = titleEp === episode && (!requiresSeasonQualificationForRelative || hasExplicitMatchingSeasonTag);
+
         if (!matchesRel && !matchesAbs) {
           console.warn(`[StreamValidator] Release fansub com episódio divergente [Ep ${titleEp} vs T${season}E${episode}${absoluteEpisode ? ` / abs ${absoluteEpisode}` : ''}]: ${primaryLine}`);
           return false;

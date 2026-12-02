@@ -330,16 +330,52 @@ export class SourceConfidenceEngine {
       return evalResult;
     }
 
-    // Proteção bidirecional de temporada explícita para qualquer temporada (ex: 1st Season rejeitada em T2/T3; 2nd Season rejeitada em T3)
+    // Proteção bidirecional de temporada explícita para qualquer temporada (ex: Season 0 / 1st Season rejeitada em T2/T3; 2nd Season rejeitada em T3)
     if (identity.season !== undefined && identity.season > 0 && !episodeTag) {
+      if (/\b(?:season\s*0|temporada\s*0|s00|ova|oad)\b/i.test(streamTitle)) {
+        reasons.push('Especial/OVA/Season 0 rejeitado para episódio regular');
+        const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
+        this.recordDiagnostic(stream, identity, evalResult);
+        return evalResult;
+      }
+
       const explicitSeasonMatch = streamTitle.match(/\b(\d{1,2})(?:(?:st|nd|rd|th)\s+season|[ªa°º]\s*temporada)\b|\b(?:season|temporada|sais(?:on)?)\s*0*(\d{1,2})\b/i);
       if (explicitSeasonMatch) {
         const declaredSeason = Number(explicitSeasonMatch[1] || explicitSeasonMatch[2]);
-        if (declaredSeason > 0 && declaredSeason <= 50 && declaredSeason !== identity.season) {
+        if (declaredSeason >= 0 && declaredSeason <= 50 && declaredSeason !== identity.season) {
           reasons.push(`Fonte pertence à Temporada ${declaredSeason}, divergindo da Temporada ${identity.season} solicitada`);
           const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
           this.recordDiagnostic(stream, identity, evalResult);
           return evalResult;
+        }
+      }
+
+      // Proteção contra release fansub sem qualificação de temporada (ex: "[SubsPlease] Show - 01" ao pedir T2E1 abs=25)
+      if (
+        identity.season > 1 &&
+        identity.episode !== undefined &&
+        typeof identity.absoluteEpisode === 'number' &&
+        identity.absoluteEpisode !== identity.episode
+      ) {
+        const primaryLine = streamTitle.split('\n')[0] || '';
+        const fansubMatch = primaryLine.match(/(?:^|[^\d])\s-\s0*(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|1080p|720p|480p|2160p|web|mkv|mp4|$))/i);
+        if (fansubMatch && !/\d+\s*-\s*\d+/.test(primaryLine.slice(Math.max(0, (fansubMatch.index || 0) - 4), (fansubMatch.index || 0) + fansubMatch[0].length + 4))) {
+          const titleEp = parseInt(fansubMatch[1], 10);
+          const romanBySeason: Record<number, string> = { 2: 'ii', 3: 'iii', 4: 'iv', 5: 'v' };
+          const hasMatchingSeasonMarker =
+            new RegExp(`\\b(?:season|temporada|sais(?:on)?)\\s*0*${identity.season}\\b`, 'i').test(primaryLine) ||
+            new RegExp(`\\b0*${identity.season}(?:(?:st|nd|rd|th)\\s+season|[ªa°º]\\s*temporada)\\b`, 'i').test(primaryLine) ||
+            new RegExp(`\\b[st]0*${identity.season}\\b`, 'i').test(primaryLine) ||
+            (romanBySeason[identity.season] ? new RegExp(`\\b${romanBySeason[identity.season]}\\b`, 'i').test(primaryLine) : false);
+
+          const validAbsolute = titleEp === identity.absoluteEpisode;
+          const validQualifiedRel = titleEp === identity.episode && hasMatchingSeasonMarker;
+          if (!validAbsolute && !validQualifiedRel) {
+            reasons.push(`Release fansub "${primaryLine}" (Ep ${titleEp}) sem qualificação da T${identity.season} diverge do episódio absoluto esperado (${identity.absoluteEpisode})`);
+            const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
+            this.recordDiagnostic(stream, identity, evalResult);
+            return evalResult;
+          }
         }
       }
     }

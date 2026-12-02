@@ -94,6 +94,8 @@ export interface AnimeSeasonIdentityEntry {
 }
 
 export interface ResolvedEpisodeCoordinates {
+  canonicalSeriesId?: string;
+  canonicalEpisodeKey?: string;
   season: number;
   episode: number;
   absoluteNumber?: number;
@@ -253,6 +255,7 @@ export const VERIFIED_ANIME_FRANCHISES: CanonicalAnimeFranchise[] = [
 /** Cache dinâmico em memória para estruturas de temporadas descobertas via TMDB Episode Groups / Cinemeta */
 const dynamicSeasonStructures = new Map<string, DynamicSeasonRange[]>();
 const dynamicImdbToTmdb = new Map<string, string>();
+const dynamicFlattenedTmdbShows = new Set<string>();
 
 /**
  * Normaliza texto preservando letras Unicode (inclusive kanji/kana japoneses) para comparações seguras.
@@ -537,12 +540,12 @@ export function resolveCanonicalAnimeEntry(input: Parameters<typeof findVerified
 
 /**
  * Indica se o TMDB ID corresponde a uma obra sabidamente achatada em Season 1 no TMDB
- * (ou que já possui estrutura dinâmica de temporadas registrada via Episode Groups).
+ * (ou já teve achatamento confirmado via Episode Groups / fatiamento canônico).
  */
 export function isKnownFlattenedTmdbShow(tmdbId: string | number): boolean {
   const clean = String(tmdbId || '').trim().replace(/^tmdb-?/i, '');
   if (!clean) return false;
-  if (dynamicSeasonStructures.has(clean)) return true;
+  if (dynamicFlattenedTmdbShows.has(clean)) return true;
   return VERIFIED_ANIME_FRANCHISES.some(f => f.tmdbId === clean && Boolean(f.tmdbEpisodeGroupId));
 }
 
@@ -558,7 +561,8 @@ export function getPreferredEpisodeGroupId(tmdbId: string | number): string | un
 export function recordDynamicSeasonStructure(
   tmdbId: string | number,
   ranges: DynamicSeasonRange[],
-  imdbId?: string
+  imdbId?: string,
+  options?: { isFlattened?: boolean }
 ): void {
   const clean = String(tmdbId || '').trim().replace(/^tmdb-?/i, '');
   if (!clean || !Array.isArray(ranges) || ranges.length === 0) return;
@@ -592,6 +596,9 @@ export function recordDynamicSeasonStructure(
 
   const sorted = Array.from(mergedMap.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
   dynamicSeasonStructures.set(clean, sorted);
+  if (options?.isFlattened) {
+    dynamicFlattenedTmdbShows.add(clean);
+  }
   if (imdbId && /^tt\d+$/i.test(imdbId.trim())) {
     dynamicImdbToTmdb.set(imdbId.trim().toLowerCase(), clean);
   }
@@ -600,6 +607,7 @@ export function recordDynamicSeasonStructure(
 export function clearDynamicSeasonStructures(): void {
   dynamicSeasonStructures.clear();
   dynamicImdbToTmdb.clear();
+  dynamicFlattenedTmdbShows.clear();
 }
 
 /**
@@ -627,7 +635,12 @@ export function selectCanonicalSeasonEpisodeGroup(
   const type6 = rawGroups.filter(g => g.type === 6 && (g.group_count || 0) >= 2 && (g.episode_count || 0) > 0);
   if (type6.length === 0) return null;
 
-  const namedSeasons = type6.find(g => /\b(?:seasons?|temporadas?|tv)\b/i.test(g.name || ''));
+  const isSubdivisionGroup = (name?: string) => /\b(?:cours?|parts?|partes?|arcs?|arcos?|split|blu-?ray|dvd|broadcast)\b/i.test(name || '');
+  const namedSeasons =
+    type6.find(g => /\b(?:seasons?|temporadas?)\b/i.test(g.name || '') && !isSubdivisionGroup(g.name)) ||
+    type6.find(g => /\btv\b/i.test(g.name || '') && !isSubdivisionGroup(g.name)) ||
+    type6.find(g => !isSubdivisionGroup(g.name)) ||
+    type6.find(g => /\b(?:seasons?|temporadas?|tv)\b/i.test(g.name || ''));
   const chosen = namedSeasons || type6[0];
   return { id: chosen.id, name: chosen.name || 'Seasons', type: 6 };
 }
@@ -746,13 +759,20 @@ export function normalizeTmdbEpisodeGroupResponse(
   const episodesBySeason: Record<number, NormalizedEpisodeMetadata[]> = {};
   const dynamicRanges: DynamicSeasonRange[] = [];
   const seenAbsoluteNumbers = new Set<number>();
+  const groupedEpisodesBySeason = new Map<number, NormalizedEpisodeMetadata[]>();
+  const seenRelativeBySeason = new Map<number, Set<number>>();
   let hasOngoingOrFutureEpisodes = false;
   let runningAbsolute = 1;
+  let nextImplicitSeason = 1;
 
-  regularGroups.forEach((grp, idx) => {
-    // Tenta extrair número explícito da temporada no nome do grupo ("Season 2" -> 2), senão usa ordem sequencial (idx + 1)
+  regularGroups.forEach((grp) => {
+    // Tenta extrair número explícito da temporada no nome do grupo ("Season 2" -> 2, "Season 3 Part 1" -> 3),
+    // senão usa ordem sequencial livre para evitar colisões com grupos já numerados
     const explicitNum = extractExplicitSeasonFromTitle(grp.name);
-    const seasonNumber = (explicitNum && explicitNum > 0) ? explicitNum : (idx + 1);
+    const seasonNumber = (explicitNum && explicitNum > 0) ? explicitNum : nextImplicitSeason;
+    nextImplicitSeason = (explicitNum && explicitNum > 0)
+      ? Math.max(nextImplicitSeason, seasonNumber + 1)
+      : seasonNumber + 1;
 
     // Ordena episódios dentro do grupo por `order` (ou por `episode_number`)
     const sortedRawEps = [...(grp.episodes || [])]
@@ -764,21 +784,22 @@ export function normalizeTmdbEpisodeGroupResponse(
         return (a.episode_number ?? 9999) - (b.episode_number ?? 9999);
       });
 
-    const normalizedEps: NormalizedEpisodeMetadata[] = [];
-    const seenRelativeNumbers = new Set<number>();
+    const existingSeasonEps = groupedEpisodesBySeason.get(seasonNumber) || [];
+    const seenRelativeNumbers = seenRelativeBySeason.get(seasonNumber) || new Set<number>();
 
-    sortedRawEps.forEach((rawEp, epIdx) => {
-      const relativeNumber = epIdx + 1;
-      if (seenRelativeNumbers.has(relativeNumber)) return;
-
+    sortedRawEps.forEach((rawEp) => {
       const rawAbs = typeof rawEp.episode_number === 'number' && rawEp.episode_number > 0
         ? rawEp.episode_number
         : runningAbsolute;
 
-      // Garante ausência de duplicação entre temporadas pelo número absoluto quando proveniente de temporada plana
+      // Garante ausência de duplicação entre temporadas/partes pelo número absoluto quando proveniente de temporada plana
       if (rawEp.season_number === 1 && seenAbsoluteNumbers.has(rawAbs)) {
         return;
       }
+
+      const relativeNumber = existingSeasonEps.length + 1;
+      if (seenRelativeNumbers.has(relativeNumber)) return;
+
       seenRelativeNumbers.add(relativeNumber);
       if (rawEp.season_number === 1) {
         seenAbsoluteNumbers.add(rawAbs);
@@ -810,7 +831,7 @@ export function normalizeTmdbEpisodeGroupResponse(
         ? `${TMDB_IMAGE_BASE}${rawEp.still_path}`
         : (cineMatch?.thumbnail || '');
 
-      normalizedEps.push({
+      existingSeasonEps.push({
         id: `ep-${cleanId}-${seasonNumber}-${relativeNumber}`,
         season: seasonNumber,
         number: relativeNumber,
@@ -826,7 +847,18 @@ export function normalizeTmdbEpisodeGroupResponse(
       runningAbsolute = Math.max(runningAbsolute + 1, rawAbs + 1);
     });
 
-    if (normalizedEps.length === 0) return;
+    if (existingSeasonEps.length > 0) {
+      groupedEpisodesBySeason.set(seasonNumber, existingSeasonEps);
+      seenRelativeBySeason.set(seasonNumber, seenRelativeNumbers);
+    }
+  });
+
+  const sortedSeasonNumbers = Array.from(groupedEpisodesBySeason.keys()).sort((a, b) => a - b);
+  const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find(f => f.tmdbId === cleanId);
+
+  for (const seasonNumber of sortedSeasonNumbers) {
+    const normalizedEps = groupedEpisodesBySeason.get(seasonNumber) || [];
+    if (normalizedEps.length === 0) continue;
 
     const firstAirDate = normalizedEps.find(e => e.airDate)?.airDate;
     const airedInSeason = normalizedEps.filter(e => e.airDate && e.airDate <= todayStr).length;
@@ -842,7 +874,6 @@ export function normalizeTmdbEpisodeGroupResponse(
     const absValues = normalizedEps
       .map(e => e.absoluteNumber)
       .filter((n): n is number => typeof n === 'number' && n > 0);
-    const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find(f => f.tmdbId === cleanId);
     const verifiedSeason = verifiedFranchise?.seasons.find(s => s.seasonNumber === seasonNumber);
 
     dynamicRanges.push({
@@ -856,12 +887,12 @@ export function normalizeTmdbEpisodeGroupResponse(
       aniListId: verifiedSeason?.aniListIds?.[0],
       malId: verifiedSeason?.malIds?.[0]
     });
-  });
+  }
 
   if (seasons.length < 2) return null;
 
   seasons.sort((a, b) => a.season_number - b.season_number);
-  recordDynamicSeasonStructure(cleanId, dynamicRanges, options?.imdbId);
+  recordDynamicSeasonStructure(cleanId, dynamicRanges, options?.imdbId, { isFlattened: true });
 
   return {
     tmdbId: cleanId,
@@ -975,7 +1006,7 @@ export function sliceFlatEpisodesByCanonicalSeasons(
   }
 
   if (seasons.length === 0) return null;
-  recordDynamicSeasonStructure(cleanId, dynamicRanges, franchise.imdbId);
+  recordDynamicSeasonStructure(cleanId, dynamicRanges, franchise.imdbId, { isFlattened: true });
 
   return {
     tmdbId: cleanId,
@@ -1136,21 +1167,37 @@ export function resolveCanonicalEpisodeCoordinates(
     ? String(itemOrIds.tmdbId).trim().replace(/^tmdb-?/i, '')
     : (itemOrIds.imdbId ? dynamicImdbToTmdb.get(itemOrIds.imdbId.trim().toLowerCase()) : undefined);
 
+  const buildCanonicalCoords = (
+    seriesId: string,
+    extra: Omit<ResolvedEpisodeCoordinates, 'canonicalSeriesId' | 'canonicalEpisodeKey' | 'season' | 'episode'>
+  ): ResolvedEpisodeCoordinates => ({
+    canonicalSeriesId: seriesId,
+    canonicalEpisodeKey: `${seriesId}:s${s}:e${e}`,
+    season: s,
+    episode: e,
+    ...extra
+  });
+
+  const fallbackSeriesId = cleanTmdb
+    ? `tmdb:${cleanTmdb}`
+    : (itemOrIds.imdbId
+        ? `imdb:${itemOrIds.imdbId.trim().toLowerCase()}`
+        : `item:${String(itemOrIds.id || 'unknown').trim().toLowerCase()}`);
+
   // 1. Consulta estrutura dinâmica descoberta via TMDB Episode Group (tem contagem real mais recente)
   if (cleanTmdb && dynamicSeasonStructures.has(cleanTmdb)) {
     const ranges = dynamicSeasonStructures.get(cleanTmdb)!;
     const range = ranges.find(r => r.seasonNumber === s);
     if (range && typeof range.startAbsolute === 'number') {
-      return {
-        season: s,
-        episode: e,
+      const verifiedForDynamic = VERIFIED_ANIME_FRANCHISES.find(f => f.tmdbId === cleanTmdb);
+      return buildCanonicalCoords(verifiedForDynamic?.canonicalSeriesId || `tmdb:${cleanTmdb}`, {
         absoluteNumber: range.startAbsolute + e - 1,
         tmdbId: cleanTmdb,
-        imdbId: itemOrIds.imdbId,
+        imdbId: itemOrIds.imdbId || verifiedForDynamic?.imdbId,
         kitsuId: range.kitsuId,
         aniListId: range.aniListId,
         malId: range.malId
-      };
+      });
     }
   }
 
@@ -1160,31 +1207,25 @@ export function resolveCanonicalEpisodeCoordinates(
     const { franchise } = verified;
     const seasonSpec = franchise.seasons.find(sn => sn.seasonNumber === s);
     if (seasonSpec) {
-      return {
-        season: s,
-        episode: e,
+      return buildCanonicalCoords(franchise.canonicalSeriesId, {
         absoluteNumber: seasonSpec.startAbsolute + e - 1,
         tmdbId: franchise.tmdbId,
         imdbId: franchise.imdbId,
         kitsuId: seasonSpec.kitsuIds?.[0],
         aniListId: seasonSpec.aniListIds?.[0],
         malId: seasonSpec.malIds?.[0]
-      };
+      });
     }
-    return {
-      season: s,
-      episode: e,
+    return buildCanonicalCoords(franchise.canonicalSeriesId, {
       tmdbId: franchise.tmdbId,
       imdbId: franchise.imdbId
-    };
+    });
   }
 
-  return {
-    season: s,
-    episode: e,
+  return buildCanonicalCoords(fallbackSeriesId, {
     tmdbId: cleanTmdb,
     imdbId: itemOrIds.imdbId
-  };
+  });
 }
 
 /**

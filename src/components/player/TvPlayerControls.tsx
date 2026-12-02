@@ -871,28 +871,36 @@ export const TvPlayerControls: React.FC<TvPlayerControlsProps> = (props) => {
   const wasVisibleRef = useRef<boolean>(props.visible);
   const isClosingMenuRef = useRef<boolean>(false);
 
+  // Sincroniza temporada selecionada no drawer quando o player avança de temporada (ex: S01E24 -> S02E01)
+  useEffect(() => {
+    if (props.season && props.season > 0) {
+      setSelectedSeason(props.season);
+    }
+  }, [props.season]);
+
   // Temporadas disponíveis para animes/séries
   const availableSeasons = useMemo<number[]>(() => {
-    if (!props.episodes || props.episodes.length === 0) return [1];
-    const seasons = Array.from(new Set(props.episodes.map(e => e.season ?? 1)));
+    if (!props.episodes || props.episodes.length === 0) return [props.season ?? 1];
+    const seasons = Array.from(new Set(props.episodes.map(e => e.season ?? 1).filter(s => s > 0)));
+    if (props.season && props.season > 0 && !seasons.includes(props.season)) {
+      seasons.push(props.season);
+    }
     return seasons.sort((a, b) => a - b);
-  }, [props.episodes]);
+  }, [props.episodes, props.season]);
 
-  // Episódios da temporada atualmente selecionada no drawer
+  // Episódios da temporada atualmente selecionada no drawer (nunca fabrica episódios futuros/fictícios)
   const seasonEpisodes = useMemo<TvPlayerEpisode[]>(() => {
     if (props.episodes && props.episodes.length > 0) {
       const filtered = props.episodes.filter(e => (e.season ?? 1) === selectedSeason);
       if (filtered.length > 0) return filtered;
     }
-    // Fallback gracioso quando a obra é série/anime com episódios conhecidos
-    if (props.season && props.episode) {
-      const count = Math.max(props.episode, 10);
-      return Array.from({ length: count }, (_, i) => ({
-        id: `ep-${selectedSeason}-${i + 1}`,
-        number: i + 1,
-        season: selectedSeason,
-        title: props.episode === (i + 1) && props.episodeTitle ? props.episodeTitle : `Episódio ${i + 1}`
-      }));
+    if (props.season && props.episode && selectedSeason === props.season) {
+      return [{
+        id: `ep-${props.season}-${props.episode}`,
+        number: props.episode,
+        season: props.season,
+        title: props.episodeTitle || `Episódio ${props.episode}`
+      }];
     }
     return [];
   }, [props.episodes, selectedSeason, props.season, props.episode, props.episodeTitle]);
