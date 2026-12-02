@@ -50,7 +50,7 @@ export const PARKING_SIGNATURES = [
 // Regras específicas de bloqueio para conteúdos trocados / corrompidos em provedores upstream
 export const KNOWN_UPSTREAM_MISMATCHES: Array<{
   targetPattern: RegExp;
-  rejectStream: (stream: StremioStream, rawCandidates?: string[], episodeParams?: { season: number; episode: number }) => boolean;
+  rejectStream: (stream: StremioStream, rawCandidates?: string[], episodeParams?: { season: number; episode: number; absoluteEpisode?: number }) => boolean;
 }> = [
   // 1. Doraemon: provedores upstream mapeiam erroneamente para Sparks of Tomorrow (/1684/), kurage.live proxy ou ER Plantão Médico ou Ultraman
   {
@@ -248,6 +248,22 @@ export const KNOWN_UPSTREAM_MISMATCHES: Array<{
       return !integrity.valid;
     }
   },
+  // 10. Diários de uma Apotecária (The Apothecary Diaries / Kusuriya no Hitorigoto / tt26743760 / 220542)
+  // Isola estritamente a série TV de curtas ONA/especiais (Maomao no Hitorigoto), do filme (Bouhi no Hihou) e de animes homônimos
+  {
+    targetPattern: /apothecary\s+diaries|kusuriya\s+no\s+hitorigoto|di[aá]rios\s+de\s+uma\s+apotec[aá]ria|薬屋のひとりごと|tt26743760|\b220542\b/i,
+    rejectStream: (s, _rawCandidates = [], episodeParams) => {
+      if (!episodeParams || episodeParams.season <= 0) return false;
+      const text = `${s.name || ''} ${s.title || ''} ${s.description || ''} ${s.url || ''}`.toLowerCase();
+      return (
+        /maomao\s+no\s+hitorigoto|maomao'?s\s+diaries/i.test(text) ||
+        /bouhi\s+no\s+hihou|late\s+lady'?s\s+treasure|亡妃の秘宝/i.test(text) ||
+        /raven\s+of\s+the\s+inner\s+palace|koukyuu\s+no\s+karasu/i.test(text) ||
+        /\bs0?0e\d+\b/i.test(text) ||
+        /\b(?:the\s+movie|o\s+filme|gekijouban)\b/i.test(text)
+      );
+    }
+  },
 ];
 
 class StreamValidator {
@@ -403,10 +419,10 @@ class StreamValidator {
    */
   public isStreamMatchingEpisode(
     stream: StremioStream,
-    episodeParams?: { season: number; episode: number }
+    episodeParams?: { season: number; episode: number; absoluteEpisode?: number }
   ): boolean {
     if (!episodeParams) return true;
-    const { season, episode } = episodeParams;
+    const { season, episode, absoluteEpisode } = episodeParams;
     const streamTitle = (stream.title || '').trim();
     const streamName = (stream.name || '').trim();
     const streamDesc = (stream.description || '').trim();
@@ -426,15 +442,18 @@ class StreamValidator {
       mappedProdSeason = seriesSeasonMappingService.mapPresentationToProductionSeason(season).targetSeason;
     }
 
-    // 1. Tag de episódio absoluto em parênteses: ex: '(Ep. 1)', '(Ep. 13)'
+    // 1. Tag de episódio absoluto em parênteses: ex: '(Ep. 1)', '(Ep. 13)', '(Ep. 25)'
     const absMatch = text.match(/\((?:ep|episode)\.?\s*(\d+)\)/i);
     if (absMatch && season > 1) {
       const absEp = parseInt(absMatch[1], 10);
-      // Se temporada > 1 e o episódio absoluto é menor ou igual ao número do episódio relativo
-      // (ex: na T2 E1, um stream com '(Ep. 1)' é comprovadamente da Temporada 1)
-      if (absEp < episode || (episode === 1 && absEp === 1)) {
-        console.warn(`[StreamValidator] Stream rejeitado por episódio absoluto da T1 em requisição da T${season}: ${streamTitle}`);
-        return false;
+      const matchesExpectedAbsolute = typeof absoluteEpisode === 'number' && absEp === absoluteEpisode;
+      if (!matchesExpectedAbsolute) {
+        // Se temporada > 1 e o episódio absoluto é menor ou igual ao número do episódio relativo
+        // (ex: na T2 E1, um stream com '(Ep. 1)' é comprovadamente da Temporada 1)
+        if (absEp < episode || (episode === 1 && absEp === 1) || (typeof absoluteEpisode === 'number' && absEp !== episode)) {
+          console.warn(`[StreamValidator] Stream rejeitado por episódio absoluto divergente (Ep. ${absEp}) em requisição da T${season}E${episode}: ${streamTitle}`);
+          return false;
+        }
       }
     }
 
@@ -485,13 +504,38 @@ class StreamValidator {
       }
     }
 
-    // 4. Numerais romanos e subtítulos de temporadas (ex: Clevatess II vs Clevatess I)
+    // 4. Numerais romanos e subtítulos ordinais de temporadas (ex: 1st/2nd/3rd Season, 2ª/3ª Temporada, Clevatess II)
     if (season === 1 && /\b(?:clevatess\s+ii|mushoku\s+tensei\s+ii|2nd\s+season|2ª\s*temporada)\b/i.test(text)) {
       console.warn(`[StreamValidator] Stream da Temporada 2 rejeitado para requisição da Temporada 1: ${streamTitle}`);
       return false;
     }
+    if (!hasExactMatch) {
+      const ordSeasonMatches = Array.from(text.matchAll(/\b(\d{1,2})(?:(?:st|nd|rd|th)\s+season|[ªa°º]\s*temporada)\b/gi));
+      for (const om of ordSeasonMatches) {
+        const declaredSeason = parseInt(om[1], 10);
+        if (declaredSeason > 0 && declaredSeason <= 50 && declaredSeason !== season) {
+          console.warn(`[StreamValidator] Stream da Temporada ${declaredSeason} rejeitado para requisição da Temporada ${season}: ${streamTitle}`);
+          return false;
+        }
+      }
+    }
 
-        // 5. Validação de divergência explícita no nome do arquivo na URL
+    // 4.5. Validação de numeração fansub/absoluta no título do release (ex: "[SubsPlease] Kusuriya no Hitorigoto - 57 (1080p)")
+    if (!hasExactMatch && streamTitle) {
+      const primaryLine = streamTitle.split('\n')[0] || '';
+      const fansubMatch = primaryLine.match(/(?:^|[^\d])\s-\s0*(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|1080p|720p|480p|2160p|web|mkv|mp4|$))/i);
+      if (fansubMatch && !/\d+\s*-\s*\d+/.test(primaryLine.slice(Math.max(0, (fansubMatch.index || 0) - 4), (fansubMatch.index || 0) + fansubMatch[0].length + 4))) {
+        const titleEp = parseInt(fansubMatch[1], 10);
+        const matchesRel = titleEp === episode;
+        const matchesAbs = typeof absoluteEpisode === 'number' && titleEp === absoluteEpisode;
+        if (!matchesRel && !matchesAbs) {
+          console.warn(`[StreamValidator] Release fansub com episódio divergente [Ep ${titleEp} vs T${season}E${episode}${absoluteEpisode ? ` / abs ${absoluteEpisode}` : ''}]: ${primaryLine}`);
+          return false;
+        }
+      }
+    }
+
+    // 5. Validação de divergência explícita no nome do arquivo na URL
     const pathSegments = urlPath.split('/').filter(Boolean);
     let filename = pathSegments.pop() || '';
     if (filename.toLowerCase().endsWith('.m3u8') && pathSegments.length > 0) {
@@ -500,6 +544,7 @@ class StreamValidator {
 
     if (filename) {
       let fileEp: number | null = null;
+      let isExplicitSeasonEpisodeFile = false;
       const opMatch = filename.match(/\b(?:op|one[-_ ]?piece)[-_ ]*0*(\d{1,4})\b/i);
       const seMatch = filename.match(/\b(?:s|t)0*(\d{1,2})[-_ ]*(?:e|ep)0*(\d{1,4})\b/i);
       const epPrefixMatch = filename.match(/\b(?:ep|episode)[-_ ]*0*(\d{1,4})\b/i);
@@ -508,6 +553,7 @@ class StreamValidator {
       if (opMatch) {
         fileEp = parseInt(opMatch[1], 10);
       } else if (seMatch) {
+        isExplicitSeasonEpisodeFile = true;
         const fileSeason = parseInt(seMatch[1], 10);
         fileEp = parseInt(seMatch[2], 10);
         if (fileSeason !== season) {
@@ -523,9 +569,13 @@ class StreamValidator {
         }
       }
 
-      if (fileEp !== null && fileEp !== episode) {
-        console.warn(`[StreamValidator] Stream rejeitado por episódio divergente no arquivo [Arq: Ep ${fileEp} vs Requisitado: Ep ${episode}]: ${filename}`);
-        return false;
+      if (fileEp !== null) {
+        const matchesRelative = fileEp === episode;
+        const matchesAbsolute = !isExplicitSeasonEpisodeFile && typeof absoluteEpisode === 'number' && fileEp === absoluteEpisode;
+        if (!matchesRelative && !matchesAbsolute) {
+          console.warn(`[StreamValidator] Stream rejeitado por episódio divergente no arquivo [Arq: Ep ${fileEp} vs Requisitado: Ep ${episode}${absoluteEpisode ? ` / abs ${absoluteEpisode}` : ''}]: ${filename}`);
+          return false;
+        }
       }
     }
 
@@ -541,7 +591,7 @@ class StreamValidator {
     targetTitle?: string,
     originalTitle?: string,
     alternateTitles?: string[],
-    episodeParams?: { season: number; episode: number }
+    episodeParams?: { season: number; episode: number; absoluteEpisode?: number }
   ): boolean {
     const sTitle = (stream.title || stream.description || '').trim();
     const sName = (stream.name || '').trim();
@@ -731,7 +781,7 @@ class StreamValidator {
   public isContentMatchingTarget(
     streamText: string,
     targetTitle: string,
-    episodeParams?: { season: number; episode: number }
+    episodeParams?: { season: number; episode: number; absoluteEpisode?: number }
   ): boolean {
     if (!targetTitle || !streamText) return true;
     const normalize = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
@@ -781,7 +831,7 @@ class StreamValidator {
     targetTitle?: string,
     originalTitle?: string,
     alternateTitles?: string[],
-    episodeParams?: { season: number; episode: number }
+    episodeParams?: { season: number; episode: number; absoluteEpisode?: number }
   ): StremioStream[] {
     return streams.filter(s => {
       if (!s.url && !s.infoHash) return false;

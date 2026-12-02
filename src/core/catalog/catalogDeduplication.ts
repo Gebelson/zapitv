@@ -15,6 +15,7 @@ export function normalizeCatalogText(text?: string): string {
 
 import { canonicalCatalogMaster } from './CanonicalCatalogMaster';
 import { ContentType } from '../../../types';
+import { isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry } from '../anime/animeSeasonNormalizer';
 
 /**
  * Extrai o conjunto completo de chaves canônicas de um item de catálogo
@@ -74,6 +75,19 @@ export function getCanonicalKeysForItem(item: ContentItem): string[] {
 
   const cat = isAnime ? 'anime' : (isMovie ? 'movie' : 'series');
   const tmdbMediaType = isMovie ? 'movie' : 'tv';
+
+  // 3.5. Chaves Canônicas Unificadas para franquias de anime divididas por temporada entre AniList/Kitsu/TMDB
+  // Isola estritamente filmes, OVAs, ONAs e especiais via isNonSeriesAnimeEntry
+  if (!isMovie && !isNonSeriesAnimeEntry(item)) {
+    const canonAnime = resolveCanonicalAnimeEntry(item);
+    if (canonAnime) {
+      keys.add(`canonical:${canonAnime.canonicalSeriesId.toLowerCase()}`);
+      keys.add(`tmdb:tv:${canonAnime.tmdbId.toLowerCase()}`);
+      if (canonAnime.imdbId) {
+        keys.add(`imdb:${canonAnime.imdbId.toLowerCase()}`);
+      }
+    }
+  }
 
   // 4. Chave TMDb qualificada por tipo de mídia
   if (item.tmdbId) {
@@ -183,6 +197,15 @@ export function deduplicateContentItems(items: ContentItem[]): ContentItem[] {
       }
       if (!matchedItem.overview && item.overview) matchedItem.overview = item.overview;
       if (!matchedItem.description && item.description) matchedItem.description = item.description;
+      if (item.seasonsCount && (!matchedItem.seasonsCount || item.seasonsCount > matchedItem.seasonsCount)) {
+        matchedItem.seasonsCount = item.seasonsCount;
+      }
+      if (item.alternateTitles && item.alternateTitles.length > 0) {
+        matchedItem.alternateTitles = Array.from(new Set([...(matchedItem.alternateTitles || []), ...item.alternateTitles]));
+      }
+      if (item.knownAliases && item.knownAliases.length > 0) {
+        matchedItem.knownAliases = Array.from(new Set([...(matchedItem.knownAliases || []), ...item.knownAliases]));
+      }
       if ((!matchedItem.episodes || matchedItem.episodes.length === 0) && item.episodes) matchedItem.episodes = item.episodes;
       
       // Indexa as novas chaves deste item no mapa para que futuros matches também o encontrem

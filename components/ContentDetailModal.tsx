@@ -212,19 +212,25 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   }, [initialItem]);
   const [totalSeasons, setTotalSeasons] = useState(() => {
     if (initialPresentationSeasons > 1) return initialPresentationSeasons;
+    if (initialAnimeMapping?.seasonsCount && initialAnimeMapping.seasonsCount > 0) {
+      return Math.max(initialItem.seasonsCount || 1, initialAnimeMapping.seasonsCount);
+    }
     if (initialItem.seasonsCount && initialItem.seasonsCount > 0) return initialItem.seasonsCount;
-    if (initialAnimeMapping) return 3;
     return 1;
   });
   const [availableSeasons, setAvailableSeasons] = useState<number[]>(() => {
     if (initialPresentationSeasons > 1) {
       return Array.from({ length: initialPresentationSeasons }, (_, i) => i + 1);
     }
+    if (initialAnimeMapping?.seasonsCount && initialAnimeMapping.seasonsCount > 1) {
+      const count = Math.max(initialItem.seasonsCount || 1, initialAnimeMapping.seasonsCount);
+      return Array.from({ length: count }, (_, i) => i + 1);
+    }
     if (initialItem.episodes && initialItem.episodes.length > 0) {
       const sSet = new Set(initialItem.episodes.map((e: any) => Number(e.season ?? 1)).filter((s: number) => s > 0));
       if (sSet.size > 0) return Array.from(sSet).sort((a: number, b: number) => a - b);
     }
-    const count = initialItem.seasonsCount || (initialAnimeMapping ? 3 : 1);
+    const count = initialItem.seasonsCount || 1;
     return Array.from({ length: Math.max(1, count) }, (_, i) => i + 1);
   });
   const [isPlaying, setIsPlaying] = useState(false);
@@ -305,20 +311,33 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   // Dynamic episodes from TMDB
   const [episodes, setEpisodes] = useState<{
     id: string;
+    season?: number;
     number: number;
+    absoluteNumber?: number;
     title: string;
     description: string;
     image: string;
   }[]>(() => {
     if (initialItem.episodes && initialItem.episodes.length > 0) {
-      const season = initialSeason || initialContinuity.season || 1;
+      const season = initialSeason || (initialContinuity.hasStarted ? initialContinuity.season : undefined) || initialAnimeMapping?.defaultSeason || 1;
       const filtered = initialItem.episodes.filter((e: any) => Number(e.season ?? 1) === season);
       return episodeAvailabilityService.filterAiredEpisodes(filtered as any[]);
     }
     return [];
   });
+  const loadedEpisodesSeasonRef = useRef<number | null>(
+    episodes.length > 0 ? currentSeason : null
+  );
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(false);
   const [retryEpisodeTrigger, setRetryEpisodeTrigger] = useState(0);
+
+  const handleSeasonChange = useCallback((nextSeason: number) => {
+    if (nextSeason === currentSeason) return;
+    loadedEpisodesSeasonRef.current = null;
+    setEpisodes([]);
+    setIsLoadingEpisodes(true);
+    setCurrentSeason(nextSeason);
+  }, [currentSeason]);
 
   // Parâmetros do player (filme ou série/EP)
   const [currentEpisodeParams, setCurrentEpisodeParams] = useState<{season: number, episode: number} | null>(null);
@@ -344,18 +363,24 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
 
   // Referência perfeitamente estável do objeto item passado ao player para eliminar loops e re-renderizações desnecessárias
   const stablePlayerItem = useMemo(() => {
-    if (item.episodes && item.episodes.length > 0) return item;
-    if (episodes && episodes.length > 0) {
+    if (episodes && episodes.length > 0 && loadedEpisodesSeasonRef.current === currentSeason) {
       return {
         ...item,
+        seasonsCount: Math.max(item.seasonsCount || 1, totalSeasons),
         episodes: episodes.map(e => ({
           ...e,
           season: (e as any).season ?? currentSeason
         }))
       };
     }
+    if (item.episodes && item.episodes.length > 0) {
+      return {
+        ...item,
+        seasonsCount: Math.max(item.seasonsCount || 1, totalSeasons)
+      };
+    }
     return item;
-  }, [item.id, item.title, item.type, item.mediaFormat, item.episodes, episodes, currentSeason]);
+  }, [item.id, item.title, item.type, item.mediaFormat, item.tmdbId, item.imdbId, item.seasonsCount, item.episodes, episodes, currentSeason, totalSeasons]);
 
   const verifiedStreamsForPlayer = useMemo(() => prioritizeRememberedSources(
     (item.verifiedStreams || []).map(source => ({ ...source, providerId: source.providerId || 'zapitv-verified' })),
@@ -496,8 +521,8 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   // Abertura segura e estável dos detalhes: metadados já carregados e fontes gerenciadas por prefetchSources
 
   const getEpisodeProgress = useCallback((season: number, episode: number): number => {
-    return storageService.getSyncEpisodeProgress(item.id, season, episode);
-  }, [item.id, progressVersion]);
+    return storageService.getSyncEpisodeProgress(item, season, episode);
+  }, [item, progressVersion]);
 
   // Continuidade de reprodução baseada no histórico salvo
   const playbackContinuity = useMemo(() => {
@@ -758,7 +783,9 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     if (!hasEpisodes) return;
     let active = true;
     const fetchEpisodes = async () => {
-      setIsLoadingEpisodes(true);
+      if (loadedEpisodesSeasonRef.current !== currentSeason) {
+        setIsLoadingEpisodes(true);
+      }
       try {
         const fetchEpPromise = (async () => {
           const rawId = item.tmdbId || item.id;
@@ -804,11 +831,17 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           });
 
           if (airedEps.length > 0) {
+            loadedEpisodesSeasonRef.current = currentSeason;
             setEpisodes(uniqueEpisodes(airedEps));
           } else if (rawEps.length === 0) {
-            // Em caso de erro temporário de rede ou timeout, preserva os episódios se já existirem
-            setEpisodes(prev => prev.length > 0 ? prev : []);
+            // Preserva episódios em caso de erro temporário SOMENTE se pertencerem à mesma temporada ativa
+            if (loadedEpisodesSeasonRef.current === currentSeason) {
+              setEpisodes(prev => prev.length > 0 ? prev : []);
+            } else {
+              setEpisodes([]);
+            }
           } else {
+            loadedEpisodesSeasonRef.current = currentSeason;
             setEpisodes([]);
           }
           setIsLoadingEpisodes(false);
@@ -833,7 +866,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
       } catch (e) {
         console.warn('Erro ao carregar episódios:', e);
         if (active) {
-          setEpisodes(prev => prev.length > 0 ? prev : []);
+          if (loadedEpisodesSeasonRef.current === currentSeason) {
+            setEpisodes(prev => prev.length > 0 ? prev : []);
+          } else {
+            setEpisodes([]);
+          }
         }
       } finally {
         if (active) {
@@ -1538,12 +1575,19 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               <div className="px-4 sm:px-8 md:px-12 py-5 sm:py-8 border-t border-white/5 bg-transparent">
                 <div className="flex flex-row justify-between items-center mb-6 sm:mb-8 gap-3">
                   <div className="flex items-center gap-3">
-                    <h3 className="text-lg sm:text-xl md:text-2xl font-black text-white">Episódios</h3>
+                    <h3 className="text-lg sm:text-xl md:text-2xl font-black text-white">
+                      Episódios
+                      {!isLoadingEpisodes && episodes.length > 0 && (
+                        <span className="ml-2 text-xs sm:text-sm font-semibold text-gray-400">
+                          ({episodes.length})
+                        </span>
+                      )}
+                    </h3>
                   </div>
                   <SeasonSelectTv 
                     currentSeason={currentSeason} 
                     availableSeasons={availableSeasons} 
-                    onChange={setCurrentSeason} 
+                    onChange={handleSeasonChange} 
                   />
                 </div>
 

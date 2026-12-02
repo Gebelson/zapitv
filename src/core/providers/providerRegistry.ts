@@ -23,6 +23,7 @@ import { tvPerformanceService } from '../tv/tvPerformanceService';
 import { LruCache } from '../cache/LruCache';
 import { getRememberedSources, prioritizeRememberedSources } from './sourceMemory';
 import { isSourceTechnicallyPlayable, isSourceTemporarilyProblematic } from './sourceReadiness';
+import { isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry, resolveCanonicalEpisodeCoordinates } from '../anime/animeSeasonNormalizer';
 
 export type DeliveryCapacity =
   | 'METADATA_ONLY'
@@ -1008,6 +1009,28 @@ class ProviderRegistryService {
       ...((id as any).alternateTitles || []),
       ...((id as any).knownAliases || [])
     ];
+
+    // Resolução canônica para franquias de anime divididas por temporada entre AniList/Kitsu/TMDB
+    if (type !== 'movie' && !isNonSeriesAnimeEntry({ id: rawTargetId, tmdbId: tmdbNum, imdbId: imdbStr, title: targetTitle, originalTitle, mediaFormat: 'series' })) {
+      const canonicalAnime = resolveCanonicalAnimeEntry({
+        id: rawTargetId,
+        tmdbId: tmdbNum || undefined,
+        imdbId: imdbStr || undefined,
+        title: targetTitle,
+        originalTitle,
+        alternateTitles,
+        mediaFormat: 'series'
+      });
+      if (canonicalAnime) {
+        if (!tmdbNum && canonicalAnime.tmdbId) tmdbNum = canonicalAnime.tmdbId;
+        if (!imdbStr && canonicalAnime.imdbId) imdbStr = canonicalAnime.imdbId;
+        if (canonicalAnime.aliases) {
+          for (const alias of canonicalAnime.aliases) {
+            if (!alternateTitles.includes(alias)) alternateTitles.push(alias);
+          }
+        }
+      }
+    }
     const candidateIds = [rawTargetId, imdbStr, tmdbNum ? `tmdb-${tmdbNum}` : '', tmdbNum].filter(Boolean);
     for (const cid of candidateIds) {
       if (!alternateTitles.includes(cid)) alternateTitles.push(cid);
@@ -1245,14 +1268,28 @@ class ProviderRegistryService {
       year: id.year || openItem?.year || catalogItem?.year || 0,
       originalTitle: id.originalTitle || openItem?.originalTitle || catalogItem?.originalTitle,
       image: openItem?.image || '',
-      tmdbId: id.tmdbId ? String(id.tmdbId) : undefined,
+      tmdbId: tmdbNum || (id.tmdbId ? String(id.tmdbId) : undefined),
       imdbId: imdbStr || id.imdbId,
       genres: openItem?.genres || [],
       alternateTitles,
       knownAliases: alternateTitles
     };
 
-    const identity = canonicalIdentityService.buildIdentity(itemTarget, episode);
+    const epCoords = episode && (type === 'series' || type === 'anime')
+      ? resolveCanonicalEpisodeCoordinates(itemTarget, episode.season, episode.episode)
+      : undefined;
+    const enrichedEpisode = episode
+      ? { ...episode, absoluteEpisode: epCoords?.absoluteNumber }
+      : undefined;
+
+    if (epCoords?.kitsuId && episode && (type === 'series' || type === 'anime')) {
+      const kitsuSeasonEpId = `kitsu:${epCoords.kitsuId}:${episode.episode}`;
+      if (!altIds.includes(kitsuSeasonEpId)) {
+        altIds.unshift(kitsuSeasonEpId);
+      }
+    }
+
+    const identity = canonicalIdentityService.buildIdentity(itemTarget, enrichedEpisode);
 
     // Small, bounded global hint; a database outage never blocks source discovery.
     const remembered = await Promise.race([
@@ -1362,7 +1399,7 @@ class ProviderRegistryService {
               const s = { ...item, title: sTitle };
               if (addon.id === 'fenixflix-animes' && /🐉\s*Malfoy/i.test(s.title || '')) continue;
               if (s.ytId || (s.url && (s.url.includes('youtube.com') || s.url.includes('youtu.be')))) continue;
-              if (streamValidator.isStreamMatchingTargetTitle(s, targetTitle, originalTitle, alternateTitles, episode)) {
+              if (streamValidator.isStreamMatchingTargetTitle(s, targetTitle, originalTitle, alternateTitles, enrichedEpisode)) {
                 const conf = sourceConfidenceEngine.evaluate(s, identity);
                 if (conf.isMatch) {
                   return true;
@@ -1391,7 +1428,7 @@ class ProviderRegistryService {
           // Fallback para IDs secundários se o primeiro não retornou nada ou não correspondeu ao título solicitado
           const secondaryCandidates = (primaryQueryId === stremioId
             ? altIds
-            : [stremioId, ...altIds.filter(a => a !== `tmdb:${tmdbNum}` && a !== tmdbNum)]).slice(0, 2);
+            : [stremioId, ...altIds.filter(a => a !== `tmdb:${tmdbNum}` && a !== tmdbNum)]).slice(0, 3);
 
           if ((!res || !res.streams || !hasMatchingStreams(res.streams)) && secondaryCandidates.length > 0 && !activeSignal?.aborted && !this.isCancelled(effectiveCacheKey)) {
             for (const altBase of secondaryCandidates) {
@@ -1618,7 +1655,7 @@ class ProviderRegistryService {
             collectedFromAddons.push(...result);
             // Emite progresso em tempo real assim que novas fontes forem descobertas
             const combinedInterim = [...streams, ...collectedFromAddons];
-            const cleanInterim = streamValidator.filterCleanStreams(combinedInterim, targetTitle, originalTitle, alternateTitles, episode)
+            const cleanInterim = streamValidator.filterCleanStreams(combinedInterim, targetTitle, originalTitle, alternateTitles, enrichedEpisode)
               .filter(s => sourceConfidenceEngine.evaluate(s, identity).isMatch);
             if (cleanInterim.length > 0) {
               const engineOnline = localEngineCache.active;
@@ -1673,7 +1710,7 @@ class ProviderRegistryService {
             }
             if (!options?.isRetryAttempt) {
               const engineOnline = localEngineCache.active;
-              const cleanInterim = streamValidator.filterCleanStreams([...streams, ...collectedFromAddons], targetTitle, originalTitle, alternateTitles, episode)
+              const cleanInterim = streamValidator.filterCleanStreams([...streams, ...collectedFromAddons], targetTitle, originalTitle, alternateTitles, enrichedEpisode)
                 .filter(s => sourceConfidenceEngine.evaluate(s, identity).isMatch);
               const readySources = cleanInterim.filter(s => isSourceTechnicallyPlayable(s) && (!s.isTorrent || engineOnline));
               // Só encerra a espera antecipadamente se atingimos uma reserva robusta de pelo menos 6 fontes
@@ -1706,7 +1743,7 @@ class ProviderRegistryService {
       rawStreamCount: streams.length
     });
 
-    const cleanStreams = streamValidator.filterCleanStreams(streams, targetTitle, originalTitle, alternateTitles, episode).filter(s => {
+    const cleanStreams = streamValidator.filterCleanStreams(streams, targetTitle, originalTitle, alternateTitles, enrichedEpisode).filter(s => {
       const conf = sourceConfidenceEngine.evaluate(s, identity);
       if (!conf.isMatch) return false;
       if (s.ytId) return false;

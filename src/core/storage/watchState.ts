@@ -1,6 +1,7 @@
 import { ContentItem, ContentType } from '../../../types';
 import { mergeContinuityMetadata } from './continuityMetadata';
 import type { DataCodec } from './localDataStore';
+import { isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry } from '../anime/animeSeasonNormalizer';
 
 export interface WatchProgress {
   contentId: string;
@@ -43,11 +44,31 @@ export function contentAliases(item: ContentItem): string[] {
   if (item.imdbId) ids.add(`imdb:${item.imdbId.trim()}`);
   if (item.tmdbId) ids.add(`tmdb:${String(item.tmdbId).trim()}`);
   if (item.aniListId) ids.add(`anilist:${item.aniListId}`);
+  if (item.type !== ContentType.MOVIE && item.mediaFormat !== 'movie' && !isNonSeriesAnimeEntry(item)) {
+    const canonicalAnime = resolveCanonicalAnimeEntry(item);
+    if (canonicalAnime) {
+      if (canonicalAnime.imdbId) ids.add(`imdb:${canonicalAnime.imdbId}`);
+      if (canonicalAnime.tmdbId) ids.add(`tmdb:${canonicalAnime.tmdbId}`);
+      ids.add(`canonical:${canonicalAnime.canonicalSeriesId}`);
+    }
+  }
   return [...ids];
 }
 
 export function sameContent(a: ContentItem, b: ContentItem): boolean {
-  if (a.type !== b.type || (a.mediaFormat && b.mediaFormat && a.mediaFormat !== b.mediaFormat)) return false;
+  const isAMovie = a.type === ContentType.MOVIE || a.mediaFormat === 'movie';
+  const isBMovie = b.type === ContentType.MOVIE || b.mediaFormat === 'movie';
+  if (isAMovie !== isBMovie) return false;
+  if (a.type !== b.type) {
+    // Permite reconciliar a mesma franquia canônica de anime quando um provedor (ex: Cinemeta) a marca como SERIES e outro como ANIME
+    const bothEpisodic = !isAMovie && !isBMovie;
+    const canonA = bothEpisodic ? resolveCanonicalAnimeEntry(a) : null;
+    const canonB = bothEpisodic ? resolveCanonicalAnimeEntry(b) : null;
+    if (!canonA || !canonB || canonA.canonicalSeriesId !== canonB.canonicalSeriesId) {
+      return false;
+    }
+  }
+  if (a.mediaFormat && b.mediaFormat && a.mediaFormat !== b.mediaFormat) return false;
   const ids = contentAliases(b);
   return contentAliases(a).some(id => ids.includes(id));
 }

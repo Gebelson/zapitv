@@ -15,6 +15,7 @@ import { scopedKey } from './watchState';
 import type { DataCodec } from './localDataStore';
 import { syncClient } from '../sync/syncClient';
 import { syncQueue } from '../sync/syncQueue';
+import { getKnownSeasonEpisodeCount, isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry } from '../anime/animeSeasonNormalizer';
 
 export interface PlaybackContinuityInfo {
   hasStarted: boolean;
@@ -408,6 +409,13 @@ export class StorageService {
         } else if (/^\d+$/.test(trimmed)) {
           keys.add(`tmdb-${trimmed}`);
         }
+        const canonFromId = resolveCanonicalAnimeEntry({ id: trimmed });
+        if (canonFromId) {
+          keys.add(canonFromId.canonicalSeriesId);
+          keys.add(canonFromId.tmdbId);
+          keys.add(`tmdb-${canonFromId.tmdbId}`);
+          if (canonFromId.imdbId) keys.add(canonFromId.imdbId);
+        }
       }
     } else if (itemOrId && typeof itemOrId === 'object') {
       if (itemOrId.id) {
@@ -427,6 +435,15 @@ export class StorageService {
         const rawTmdb = String(itemOrId.tmdbId).trim();
         keys.add(rawTmdb);
         keys.add(`tmdb-${rawTmdb}`);
+      }
+      if (itemOrId.type !== ContentType.MOVIE && itemOrId.mediaFormat !== 'movie' && !isNonSeriesAnimeEntry(itemOrId)) {
+        const canon = resolveCanonicalAnimeEntry(itemOrId);
+        if (canon) {
+          keys.add(canon.canonicalSeriesId);
+          keys.add(canon.tmdbId);
+          keys.add(`tmdb-${canon.tmdbId}`);
+          if (canon.imdbId) keys.add(canon.imdbId);
+        }
       }
     }
     return Array.from(keys);
@@ -522,12 +539,28 @@ export class StorageService {
     const isCurrentEpCompleted = pct >= 92;
 
     if (isCurrentEpCompleted) {
-      // Episódio concluído: avançar automaticamente para o próximo
-      const epCount = episodesInCurrentSeason && episodesInCurrentSeason > 0 ? episodesInCurrentSeason : undefined;
+      // Episódio concluído: avançar automaticamente para o próximo respeitando os limites reais da temporada
+      const lookupTarget = typeof itemOrId === 'object' ? itemOrId : (savedProg.item || { id: itemOrId });
+      const canonicalAnime = !isNonSeriesAnimeEntry(lookupTarget) ? resolveCanonicalAnimeEntry(lookupTarget) : null;
+      const effectiveTotalSeasons = Math.max(
+        totalSeasons || 1,
+        typeof itemOrId === 'object' ? (itemOrId.seasonsCount || 1) : 1,
+        savedProg.item?.seasonsCount || 1,
+        canonicalAnime?.seasonsCount || 1
+      );
+
+      let epCount = episodesInCurrentSeason && episodesInCurrentSeason > 0 ? episodesInCurrentSeason : undefined;
+      if (epCount === undefined && typeof itemOrId === 'object' && Array.isArray(itemOrId.episodes)) {
+        const seasonEps = itemOrId.episodes.filter(ep => (ep.season ?? 1) === s);
+        if (seasonEps.length > 0) epCount = seasonEps.length;
+      }
+      if (epCount === undefined) {
+        epCount = getKnownSeasonEpisodeCount(lookupTarget, s);
+      }
       
       if (epCount !== undefined && e >= epCount) {
         // Último episódio da temporada atual
-        if (s < totalSeasons) {
+        if (s < effectiveTotalSeasons) {
           return {
             hasStarted: true,
             isCompleted: false,
@@ -606,13 +639,13 @@ export class StorageService {
   /**
    * Retorna síncronamente a porcentagem assistida do episódio específico (0 a 100)
    */
-  public getSyncEpisodeProgress(contentId: string, season: number, episode: number): number {
-    const record = this.resolveEpisodeWatchProgress(contentId, season, episode);
+  public getSyncEpisodeProgress(contentIdOrItem: string | ContentItem, season: number, episode: number): number {
+    const record = this.resolveEpisodeWatchProgress(contentIdOrItem, season, episode);
     return record?.percentage || 0;
   }
 
-  public getSyncEpisodeProgressRecord(contentId: string, season: number, episode: number): EpisodeWatchProgress | null {
-    return this.resolveEpisodeWatchProgress(contentId, season, episode);
+  public getSyncEpisodeProgressRecord(contentIdOrItem: string | ContentItem, season: number, episode: number): EpisodeWatchProgress | null {
+    return this.resolveEpisodeWatchProgress(contentIdOrItem, season, episode);
   }
 
   public getFavorites(): Promise<string[]> {

@@ -1561,6 +1561,695 @@ var init_seriesSeasonMappingService = __esm({
   }
 });
 
+// src/core/anime/animeSeasonNormalizer.ts
+function normalizeUnicodeTitle(value) {
+  if (!value) return "";
+  return value.normalize("NFKC").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\[[^\]]*\]/g, " ").replace(/\([^\)]*\)/g, " ").replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+function isNonSeriesAnimeEntry(input) {
+  if (!input) return false;
+  if (input.mediaFormat === "movie") return true;
+  if (input.type === "FILME" /* MOVIE */) return true;
+  const fmt = String(input.format || "").toUpperCase().trim();
+  if (fmt === "MOVIE" || fmt === "OVA" || fmt === "ONA" || fmt === "SPECIAL" || fmt === "MUSIC") {
+    return true;
+  }
+  let aniId = input.aniListId;
+  if (!aniId && typeof input.id === "string") {
+    const m = input.id.match(/^anilist-(\d+)$/i);
+    if (m) aniId = parseInt(m[1], 10);
+  }
+  let kitsuId = input.kitsuId;
+  if (!kitsuId && typeof input.id === "string") {
+    const m = input.id.match(/^kitsu[-:](\d+)/i);
+    if (m) kitsuId = parseInt(m[1], 10);
+  }
+  for (const franchise of VERIFIED_ANIME_FRANCHISES) {
+    if (aniId && franchise.excludedAniListIds?.includes(aniId)) {
+      return true;
+    }
+    if (kitsuId && franchise.excludedKitsuIds?.includes(kitsuId)) {
+      return true;
+    }
+  }
+  const combined = `${input.title || ""} ${input.originalTitle || ""}`.trim();
+  if (combined) {
+    if (/\b(?:the\s+movie|o\s+filme|gekijouban|ova|ona|recap|summary|mini\s+anime|picture\s+drama)\b/i.test(combined)) {
+      return true;
+    }
+    if (/maomao\s+no\s+hitorigoto|maomao'?s\s+diaries|bouhi\s+no\s+hihou|late\s+lady'?s\s+treasure|亡妃の秘宝/i.test(combined)) {
+      return true;
+    }
+  }
+  return false;
+}
+function extractExplicitSeasonFromTitle(title) {
+  if (!title) return null;
+  const t = title.trim();
+  const ordinalSeason = t.match(/\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i);
+  if (ordinalSeason) return parseInt(ordinalSeason[1], 10);
+  const namedSeason = t.match(/\b(?:season|temporada|saison)\s*0*(\d{1,2})\b/i);
+  if (namedSeason) return parseInt(namedSeason[1], 10);
+  const ptOrdinal = t.match(/\b(\d{1,2})[ªa°º]\s*temporada\b/i);
+  if (ptOrdinal) return parseInt(ptOrdinal[1], 10);
+  const jpSeason = t.match(/第\s*(\d{1,2})\s*(?:期|シーズン)/);
+  if (jpSeason) return parseInt(jpSeason[1], 10);
+  const trailingRoman = t.match(/(?<!\bpart\s)(?<!\bcour\s)\b(II|III|IV|V)\s*$/);
+  if (trailingRoman) {
+    const map = { II: 2, III: 3, IV: 4, V: 5 };
+    return map[trailingRoman[1]] || null;
+  }
+  return null;
+}
+function stripSeasonSuffixFromTitle(title) {
+  if (!title) return "";
+  return title.replace(/\s*[:\-–—]?\s*\b\d{1,2}(?:st|nd|rd|th)\s+season\b(?:\s*(?:part|cour)\s*\d+)?/gi, "").replace(/\s*[:\-–—]?\s*\b(?:season|temporada|saison)\s*\d{1,2}\b(?:\s*(?:part|cour)\s*\d+)?/gi, "").replace(/\s*[:\-–—]?\s*\b\d{1,2}[ªa°º]\s*temporada\b(?:\s*(?:parte|cour)\s*\d+)?/gi, "").replace(/\s*[:\-–—]?\s*\b(?:part|parte|cour)\s*\d+\b/gi, "").replace(/\s*第\s*\d{1,2}\s*(?:期|シーズン)(?:\s*第\s*\d{1,2}\s*クール)?/g, "").replace(/\s*\([^)]*\)\s*$/g, "").replace(/\s*[:\-–—]\s*$/g, "").replace(/\s+/g, " ").trim();
+}
+function isGenericEpisodeTitle(title) {
+  if (!title || !title.trim()) return true;
+  return /^(?:epis[oó]dio|episode|ep\.?)\s*#?\s*\d+\s*$/i.test(title.trim());
+}
+function isSpecialEpisodeGroupName(name, order) {
+  if (order === 0) return true;
+  const n = (name || "").trim().toLowerCase();
+  if (!n) return false;
+  return /\b(?:specials?|especiais|especial|extras?|ovas?|onas?|movies?|filmes?|recaps?|shorts?|mini|prologue|pilots?)\b/i.test(n);
+}
+function findVerifiedAnimeFranchise(input) {
+  if (!input) return null;
+  if (isNonSeriesAnimeEntry(input)) return null;
+  const cleanTmdb = input.tmdbId ? String(input.tmdbId).trim().replace(/^tmdb-?/i, "") : typeof input.id === "string" && /^tmdb-(\d+)$/i.test(input.id.trim()) ? input.id.trim().slice(5) : "";
+  const cleanImdb = (input.imdbId || (typeof input.id === "string" && /^tt\d+$/i.test(input.id.trim()) ? input.id.trim() : "")).trim().toLowerCase();
+  let aniId = input.aniListId;
+  if (!aniId && typeof input.id === "string") {
+    const m = input.id.match(/^anilist-(\d+)$/i);
+    if (m) aniId = parseInt(m[1], 10);
+  }
+  if (!aniId && typeof input.canonicalId === "string") {
+    const m = input.canonicalId.match(/anilist:(\d+)/i);
+    if (m) aniId = parseInt(m[1], 10);
+  }
+  let kitsuId = input.kitsuId;
+  if (!kitsuId && typeof input.id === "string") {
+    const m = input.id.match(/^kitsu[-:](\d+)/i);
+    if (m) kitsuId = parseInt(m[1], 10);
+  }
+  for (const franchise of VERIFIED_ANIME_FRANCHISES) {
+    if (aniId && franchise.excludedAniListIds?.includes(aniId)) return null;
+    if (kitsuId && franchise.excludedKitsuIds?.includes(kitsuId)) return null;
+    const rawTitlesJoined = `${input.title || ""} ${input.originalTitle || ""}`;
+    if (franchise.excludedTitlePatterns?.some((pat) => pat.test(rawTitlesJoined))) {
+      return null;
+    }
+    if (aniId) {
+      const s = franchise.seasons.find((sn) => sn.aniListIds?.includes(aniId));
+      if (s) return { franchise, matchedSeason: s.seasonNumber };
+    }
+    if (input.malId) {
+      const s = franchise.seasons.find((sn) => sn.malIds?.includes(input.malId));
+      if (s) return { franchise, matchedSeason: s.seasonNumber };
+    }
+    if (kitsuId) {
+      const s = franchise.seasons.find((sn) => sn.kitsuIds?.includes(kitsuId));
+      if (s) return { franchise, matchedSeason: s.seasonNumber };
+    }
+    if (cleanTmdb && cleanTmdb === franchise.tmdbId) {
+      const inferred = extractExplicitSeasonFromTitle(input.title) ?? extractExplicitSeasonFromTitle(input.originalTitle);
+      return { franchise, matchedSeason: inferred ?? void 0 };
+    }
+    if (cleanImdb && cleanImdb === franchise.imdbId.toLowerCase()) {
+      const inferred = extractExplicitSeasonFromTitle(input.title) ?? extractExplicitSeasonFromTitle(input.originalTitle);
+      return { franchise, matchedSeason: inferred ?? void 0 };
+    }
+    if (input.id === franchise.canonicalSeriesId || input.canonicalId === franchise.canonicalSeriesId) {
+      return { franchise };
+    }
+    const franchiseNormAliases = new Set(
+      [franchise.canonicalTitle, franchise.originalTitle, ...franchise.aliases].filter(Boolean).map((a) => normalizeUnicodeTitle(a)).filter((a) => a.length >= 3)
+    );
+    const candidateTitles = [
+      input.title,
+      input.originalTitle,
+      ...input.alternateTitles || [],
+      ...input.knownAliases || []
+    ].filter((v) => Boolean(v && v.trim()));
+    for (const cand of candidateTitles) {
+      const normExact = normalizeUnicodeTitle(cand);
+      const normStripped = normalizeUnicodeTitle(stripSeasonSuffixFromTitle(cand));
+      if (normExact && franchiseNormAliases.has(normExact) || normStripped && franchiseNormAliases.has(normStripped)) {
+        const inferred = extractExplicitSeasonFromTitle(cand) ?? extractExplicitSeasonFromTitle(input.title) ?? extractExplicitSeasonFromTitle(input.originalTitle);
+        return { franchise, matchedSeason: inferred ?? void 0 };
+      }
+    }
+  }
+  return null;
+}
+function resolveCanonicalAnimeEntry(input) {
+  const found = findVerifiedAnimeFranchise(input);
+  if (!found) return null;
+  const { franchise, matchedSeason } = found;
+  const seasonSpec = franchise.seasons.find((s) => s.seasonNumber === (matchedSeason || 1)) || franchise.seasons[0];
+  const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const launchedSeasons = franchise.seasons.filter((s) => !s.airDate || s.airDate <= todayStr);
+  const effectiveSeasonsCount = Math.max(1, launchedSeasons.length);
+  return {
+    canonicalSeriesId: franchise.canonicalSeriesId,
+    tmdbId: franchise.tmdbId,
+    imdbId: franchise.imdbId,
+    defaultSeason: matchedSeason || 1,
+    canonicalTitle: franchise.canonicalTitle,
+    seasonsCount: effectiveSeasonsCount,
+    aniListId: seasonSpec?.aniListIds?.[0],
+    malId: seasonSpec?.malIds?.[0],
+    kitsuId: seasonSpec?.kitsuIds?.[0],
+    aliases: [...franchise.aliases],
+    premiereYear: franchise.premiereYear
+  };
+}
+function isKnownFlattenedTmdbShow(tmdbId) {
+  const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
+  if (!clean2) return false;
+  if (dynamicSeasonStructures.has(clean2)) return true;
+  return VERIFIED_ANIME_FRANCHISES.some((f) => f.tmdbId === clean2 && Boolean(f.tmdbEpisodeGroupId));
+}
+function getPreferredEpisodeGroupId(tmdbId) {
+  const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
+  return VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean2)?.tmdbEpisodeGroupId;
+}
+function recordDynamicSeasonStructure(tmdbId, ranges, imdbId) {
+  const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
+  if (!clean2 || !Array.isArray(ranges) || ranges.length === 0) return;
+  const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean2);
+  const existing = dynamicSeasonStructures.get(clean2) || [];
+  const mergedMap = /* @__PURE__ */ new Map();
+  for (const r of existing) {
+    mergedMap.set(r.seasonNumber, r);
+  }
+  for (const incoming of ranges) {
+    const prev = mergedMap.get(incoming.seasonNumber);
+    const verifiedSeason = verifiedFranchise?.seasons.find((s) => s.seasonNumber === incoming.seasonNumber);
+    const startAbsolute = verifiedSeason?.startAbsolute ?? incoming.startAbsolute ?? prev?.startAbsolute;
+    const endAbsolute = typeof startAbsolute === "number" && incoming.episodeCount > 0 ? Math.max(incoming.endAbsolute ?? 0, startAbsolute + incoming.episodeCount - 1) : incoming.endAbsolute ?? prev?.endAbsolute;
+    mergedMap.set(incoming.seasonNumber, {
+      ...prev,
+      ...incoming,
+      startAbsolute,
+      endAbsolute,
+      kitsuId: incoming.kitsuId ?? prev?.kitsuId ?? verifiedSeason?.kitsuIds?.[0],
+      aniListId: incoming.aniListId ?? prev?.aniListId ?? verifiedSeason?.aniListIds?.[0],
+      malId: incoming.malId ?? prev?.malId ?? verifiedSeason?.malIds?.[0]
+    });
+  }
+  const sorted = Array.from(mergedMap.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
+  dynamicSeasonStructures.set(clean2, sorted);
+  if (imdbId && /^tt\d+$/i.test(imdbId.trim())) {
+    dynamicImdbToTmdb.set(imdbId.trim().toLowerCase(), clean2);
+  }
+}
+function selectCanonicalSeasonEpisodeGroup(rawGroups, tmdbId) {
+  if (!Array.isArray(rawGroups) || rawGroups.length === 0) return null;
+  const preferredId = tmdbId ? getPreferredEpisodeGroupId(tmdbId) : void 0;
+  if (preferredId) {
+    const exact = rawGroups.find((g) => g.id === preferredId);
+    if (exact) {
+      return { id: exact.id, name: exact.name || "Seasons", type: exact.type ?? 6 };
+    }
+  }
+  const type6 = rawGroups.filter((g) => g.type === 6 && (g.group_count || 0) >= 2 && (g.episode_count || 0) > 0);
+  if (type6.length === 0) return null;
+  const namedSeasons = type6.find((g) => /\b(?:seasons?|temporadas?|tv)\b/i.test(g.name || ""));
+  const chosen = namedSeasons || type6[0];
+  return { id: chosen.id, name: chosen.name || "Seasons", type: 6 };
+}
+function shouldUseTmdbEpisodeGroupSplitting(tmdbData) {
+  if (!tmdbData) return false;
+  const regularSeasons = (tmdbData.seasons || []).filter((s) => s.season_number > 0 && (s.episode_count ?? 1) > 0);
+  if (regularSeasons.length !== 1) return false;
+  const chosenGroup = selectCanonicalSeasonEpisodeGroup(tmdbData.episode_groups?.results, tmdbData.id);
+  if (!chosenGroup) return false;
+  if (tmdbData.id && isKnownFlattenedTmdbShow(tmdbData.id)) return true;
+  const isJaAnimation = tmdbData.original_language === "ja" && Boolean(tmdbData.genres?.some((g) => g.id === 16));
+  const hasManyFlatEpisodes = (regularSeasons[0].episode_count || 0) >= 18;
+  return isJaAnimation && hasManyFlatEpisodes;
+}
+function normalizeTmdbEpisodeGroupResponse(tmdbId, episodeGroupPayload, options) {
+  const cleanId = String(tmdbId).trim().replace(/^tmdb-?/i, "");
+  const rawGroups = Array.isArray(episodeGroupPayload?.groups) ? episodeGroupPayload.groups : [];
+  if (rawGroups.length === 0) return null;
+  const regularGroups = rawGroups.filter((g) => {
+    if (isSpecialEpisodeGroupName(g.name, g.order)) return false;
+    const eps = Array.isArray(g.episodes) ? g.episodes : [];
+    if (eps.length === 0) return false;
+    if (eps.every((ep) => ep.season_number === 0)) return false;
+    return true;
+  }).sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+  if (regularGroups.length < 2) return null;
+  const cinemetaIndex = /* @__PURE__ */ new Map();
+  if (Array.isArray(options?.cinemetaVideos)) {
+    for (const v of options.cinemetaVideos) {
+      const s = Number(v.season);
+      const e = Number(v.episode ?? v.number);
+      if (s > 0 && e > 0) {
+        cinemetaIndex.set(`${s}:${e}`, {
+          title: v.name || v.title,
+          overview: v.overview || v.description,
+          thumbnail: v.thumbnail,
+          released: v.released
+        });
+      }
+    }
+  }
+  const now = options?.now || /* @__PURE__ */ new Date();
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const seasons = [];
+  const episodesBySeason = {};
+  const dynamicRanges = [];
+  const seenAbsoluteNumbers = /* @__PURE__ */ new Set();
+  let hasOngoingOrFutureEpisodes = false;
+  let runningAbsolute = 1;
+  regularGroups.forEach((grp, idx) => {
+    const explicitNum = extractExplicitSeasonFromTitle(grp.name);
+    const seasonNumber = explicitNum && explicitNum > 0 ? explicitNum : idx + 1;
+    const sortedRawEps = [...grp.episodes || []].filter((ep) => ep.season_number !== 0).sort((a, b) => {
+      const orderA = typeof a.order === "number" ? a.order : a.episode_number ?? 9999;
+      const orderB = typeof b.order === "number" ? b.order : b.episode_number ?? 9999;
+      if (orderA !== orderB) return orderA - orderB;
+      return (a.episode_number ?? 9999) - (b.episode_number ?? 9999);
+    });
+    const normalizedEps = [];
+    const seenRelativeNumbers = /* @__PURE__ */ new Set();
+    sortedRawEps.forEach((rawEp, epIdx) => {
+      const relativeNumber = epIdx + 1;
+      if (seenRelativeNumbers.has(relativeNumber)) return;
+      const rawAbs = typeof rawEp.episode_number === "number" && rawEp.episode_number > 0 ? rawEp.episode_number : runningAbsolute;
+      if (rawEp.season_number === 1 && seenAbsoluteNumbers.has(rawAbs)) {
+        return;
+      }
+      seenRelativeNumbers.add(relativeNumber);
+      if (rawEp.season_number === 1) {
+        seenAbsoluteNumbers.add(rawAbs);
+      }
+      const cineMatch = cinemetaIndex.get(`${seasonNumber}:${relativeNumber}`);
+      const airDate = rawEp.air_date || (cineMatch?.released ? cineMatch.released.slice(0, 10) : void 0);
+      if (!airDate || airDate > todayStr) {
+        hasOngoingOrFutureEpisodes = true;
+      }
+      let epTitle = (rawEp.name || "").trim();
+      if (!epTitle || isGenericEpisodeTitle(epTitle)) {
+        if (cineMatch?.title && !isGenericEpisodeTitle(cineMatch.title)) {
+          epTitle = cineMatch.title.trim();
+        } else {
+          epTitle = `Epis\xF3dio ${relativeNumber}`;
+        }
+      }
+      const description = (rawEp.overview || "").trim() || (cineMatch?.overview || "").trim() || "Sinopse oficial deste epis\xF3dio n\xE3o informada.";
+      const image = rawEp.still_path ? `${TMDB_IMAGE_BASE}${rawEp.still_path}` : cineMatch?.thumbnail || "";
+      normalizedEps.push({
+        id: `ep-${cleanId}-${seasonNumber}-${relativeNumber}`,
+        season: seasonNumber,
+        number: relativeNumber,
+        absoluteNumber: rawAbs,
+        title: epTitle,
+        description,
+        image,
+        stillPath: rawEp.still_path || void 0,
+        airDate,
+        releaseDate: airDate
+      });
+      runningAbsolute = Math.max(runningAbsolute + 1, rawAbs + 1);
+    });
+    if (normalizedEps.length === 0) return;
+    const firstAirDate = normalizedEps.find((e) => e.airDate)?.airDate;
+    const airedInSeason = normalizedEps.filter((e) => e.airDate && e.airDate <= todayStr).length;
+    seasons.push({
+      season_number: seasonNumber,
+      name: `Temporada ${seasonNumber}`,
+      episode_count: normalizedEps.length,
+      air_date: firstAirDate
+    });
+    episodesBySeason[seasonNumber] = normalizedEps;
+    const absValues = normalizedEps.map((e) => e.absoluteNumber).filter((n) => typeof n === "number" && n > 0);
+    const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === cleanId);
+    const verifiedSeason = verifiedFranchise?.seasons.find((s) => s.seasonNumber === seasonNumber);
+    dynamicRanges.push({
+      seasonNumber,
+      episodeCount: normalizedEps.length,
+      airedCount: airedInSeason,
+      startAbsolute: absValues.length > 0 ? Math.min(...absValues) : verifiedSeason?.startAbsolute,
+      endAbsolute: absValues.length > 0 ? Math.max(...absValues) : verifiedSeason?.endAbsolute,
+      airDate: firstAirDate,
+      kitsuId: verifiedSeason?.kitsuIds?.[0],
+      aniListId: verifiedSeason?.aniListIds?.[0],
+      malId: verifiedSeason?.malIds?.[0]
+    });
+  });
+  if (seasons.length < 2) return null;
+  seasons.sort((a, b) => a.season_number - b.season_number);
+  recordDynamicSeasonStructure(cleanId, dynamicRanges, options?.imdbId);
+  return {
+    tmdbId: cleanId,
+    imdbId: options?.imdbId,
+    source: "tmdb-episode-group",
+    episodeGroupId: episodeGroupPayload.id,
+    seasons,
+    episodesBySeason,
+    hasOngoingOrFutureEpisodes,
+    fetchedAt: now.getTime()
+  };
+}
+function sliceFlatEpisodesByCanonicalSeasons(tmdbId, flatEpisodes, options) {
+  const cleanId = String(tmdbId).trim().replace(/^tmdb-?/i, "");
+  const franchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === cleanId);
+  if (!franchise || !Array.isArray(flatEpisodes) || flatEpisodes.length === 0) return null;
+  const now = options?.now || /* @__PURE__ */ new Date();
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const sortedFlat = [...flatEpisodes].map((ep) => ({
+    ...ep,
+    absNum: Number(ep.episode_number ?? ep.number ?? 0)
+  })).filter((ep) => Number.isInteger(ep.absNum) && ep.absNum > 0).sort((a, b) => a.absNum - b.absNum);
+  const seasons = [];
+  const episodesBySeason = {};
+  const dynamicRanges = [];
+  let hasOngoingOrFutureEpisodes = false;
+  for (const seasonSpec of franchise.seasons) {
+    const startAbs = seasonSpec.startAbsolute;
+    const endAbs = seasonSpec.endAbsolute ?? Infinity;
+    const matching = sortedFlat.filter((ep) => ep.absNum >= startAbs && ep.absNum <= endAbs);
+    if (matching.length === 0) continue;
+    const normalizedEps = matching.map((ep, idx) => {
+      const relativeNum = ep.absNum - startAbs + 1;
+      const airDate = ep.airDate || ep.air_date || ep.releaseDate || void 0;
+      if (!airDate || airDate > todayStr) hasOngoingOrFutureEpisodes = true;
+      let title = (ep.title || ep.name || "").trim();
+      if (!title || isGenericEpisodeTitle(title)) {
+        title = `Epis\xF3dio ${relativeNum}`;
+      }
+      const stillPath = ep.stillPath || ep.still_path || void 0;
+      const image = ep.image || (stillPath ? `${TMDB_IMAGE_BASE}${stillPath}` : "");
+      return {
+        id: `ep-${cleanId}-${seasonSpec.seasonNumber}-${relativeNum || idx + 1}`,
+        season: seasonSpec.seasonNumber,
+        number: relativeNum || idx + 1,
+        absoluteNumber: ep.absNum,
+        title,
+        description: (ep.description || ep.overview || "").trim() || "Sinopse oficial deste epis\xF3dio n\xE3o informada.",
+        image,
+        stillPath,
+        airDate,
+        releaseDate: airDate
+      };
+    });
+    const firstAirDate = normalizedEps.find((e) => e.airDate)?.airDate || seasonSpec.airDate;
+    seasons.push({
+      season_number: seasonSpec.seasonNumber,
+      name: seasonSpec.name || `Temporada ${seasonSpec.seasonNumber}`,
+      episode_count: normalizedEps.length,
+      air_date: firstAirDate
+    });
+    episodesBySeason[seasonSpec.seasonNumber] = normalizedEps;
+    dynamicRanges.push({
+      seasonNumber: seasonSpec.seasonNumber,
+      episodeCount: normalizedEps.length,
+      airedCount: normalizedEps.filter((e) => e.airDate && e.airDate <= todayStr).length,
+      startAbsolute: startAbs,
+      endAbsolute: normalizedEps[normalizedEps.length - 1]?.absoluteNumber,
+      airDate: firstAirDate,
+      kitsuId: seasonSpec.kitsuIds?.[0],
+      aniListId: seasonSpec.aniListIds?.[0],
+      malId: seasonSpec.malIds?.[0]
+    });
+  }
+  if (seasons.length === 0) return null;
+  recordDynamicSeasonStructure(cleanId, dynamicRanges, franchise.imdbId);
+  return {
+    tmdbId: cleanId,
+    imdbId: franchise.imdbId,
+    source: "canonical-slice",
+    seasons,
+    episodesBySeason,
+    hasOngoingOrFutureEpisodes,
+    fetchedAt: now.getTime()
+  };
+}
+function normalizeCinemetaVideosToSeasons(idKey, videos, options) {
+  if (!Array.isArray(videos) || videos.length === 0) return null;
+  const now = options?.now || /* @__PURE__ */ new Date();
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const grouped = /* @__PURE__ */ new Map();
+  for (const v of videos) {
+    const s = Number(v.season);
+    const e = Number(v.episode ?? v.number);
+    if (!Number.isInteger(s) || s <= 0 || !Number.isInteger(e) || e <= 0) continue;
+    if (!grouped.has(s)) grouped.set(s, []);
+    grouped.get(s).push(v);
+  }
+  const seasonNumbers = Array.from(grouped.keys()).sort((a, b) => a - b);
+  if (seasonNumbers.length === 0) return null;
+  const seasons = [];
+  const episodesBySeason = {};
+  const dynamicRanges = [];
+  let cumulativeOffset = 0;
+  let hasOngoingOrFutureEpisodes = false;
+  const cleanTmdb = options?.tmdbId ? String(options.tmdbId).trim().replace(/^tmdb-?/i, "") : void 0;
+  const cleanImdb = options?.imdbId ? options.imdbId.trim().toLowerCase() : void 0;
+  const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find(
+    (f) => cleanTmdb && f.tmdbId === cleanTmdb || cleanImdb && f.imdbId.toLowerCase() === cleanImdb
+  );
+  for (const sNum of seasonNumbers) {
+    const rawList = grouped.get(sNum);
+    const seenEp = /* @__PURE__ */ new Set();
+    const sorted = [...rawList].sort((a, b) => Number(a.episode ?? a.number ?? 0) - Number(b.episode ?? b.number ?? 0)).filter((v) => {
+      const epNum = Number(v.episode ?? v.number ?? 0);
+      if (epNum <= 0 || seenEp.has(epNum)) return false;
+      seenEp.add(epNum);
+      return true;
+    });
+    const verifiedSeason = verifiedFranchise?.seasons.find((sn) => sn.seasonNumber === sNum);
+    const seasonStartAbs = verifiedSeason?.startAbsolute ?? cumulativeOffset + 1;
+    const normalizedEps = sorted.map((v) => {
+      const epNum = Number(v.episode ?? v.number);
+      const airDate = v.released ? String(v.released).slice(0, 10) : void 0;
+      if (!airDate || airDate > todayStr) hasOngoingOrFutureEpisodes = true;
+      const rawTitle = (v.name || v.title || "").trim();
+      const title = !rawTitle || isGenericEpisodeTitle(rawTitle) ? `Epis\xF3dio ${epNum}` : rawTitle;
+      return {
+        id: v.id || `${idKey}:${sNum}:${epNum}`,
+        season: sNum,
+        number: epNum,
+        absoluteNumber: seasonStartAbs + epNum - 1,
+        title,
+        description: (v.overview || v.description || "").trim() || "Sinopse oficial via cat\xE1logo Stremio Cinemeta.",
+        image: v.thumbnail || "",
+        airDate,
+        releaseDate: airDate
+      };
+    });
+    if (normalizedEps.length === 0) continue;
+    const firstAir = normalizedEps.find((e) => e.airDate)?.airDate;
+    seasons.push({
+      season_number: sNum,
+      name: `Temporada ${sNum}`,
+      episode_count: normalizedEps.length,
+      air_date: firstAir
+    });
+    episodesBySeason[sNum] = normalizedEps;
+    dynamicRanges.push({
+      seasonNumber: sNum,
+      episodeCount: normalizedEps.length,
+      airedCount: normalizedEps.filter((e) => e.airDate && e.airDate <= todayStr).length,
+      startAbsolute: seasonStartAbs,
+      endAbsolute: seasonStartAbs + normalizedEps.length - 1,
+      airDate: firstAir,
+      kitsuId: verifiedSeason?.kitsuIds?.[0],
+      aniListId: verifiedSeason?.aniListIds?.[0],
+      malId: verifiedSeason?.malIds?.[0]
+    });
+    cumulativeOffset = Math.max(cumulativeOffset + normalizedEps.length, seasonStartAbs + normalizedEps.length - 1);
+  }
+  if (options?.tmdbId) {
+    recordDynamicSeasonStructure(options.tmdbId, dynamicRanges, options.imdbId);
+  }
+  return {
+    tmdbId: options?.tmdbId || idKey,
+    imdbId: options?.imdbId,
+    source: "cinemeta",
+    seasons,
+    episodesBySeason,
+    hasOngoingOrFutureEpisodes,
+    fetchedAt: now.getTime()
+  };
+}
+function resolveCanonicalEpisodeCoordinates(itemOrIds, season, episode) {
+  const s = Math.max(1, Math.floor(season));
+  const e = Math.max(1, Math.floor(episode));
+  const cleanTmdb = itemOrIds.tmdbId ? String(itemOrIds.tmdbId).trim().replace(/^tmdb-?/i, "") : itemOrIds.imdbId ? dynamicImdbToTmdb.get(itemOrIds.imdbId.trim().toLowerCase()) : void 0;
+  if (cleanTmdb && dynamicSeasonStructures.has(cleanTmdb)) {
+    const ranges = dynamicSeasonStructures.get(cleanTmdb);
+    const range = ranges.find((r) => r.seasonNumber === s);
+    if (range && typeof range.startAbsolute === "number") {
+      return {
+        season: s,
+        episode: e,
+        absoluteNumber: range.startAbsolute + e - 1,
+        tmdbId: cleanTmdb,
+        imdbId: itemOrIds.imdbId,
+        kitsuId: range.kitsuId,
+        aniListId: range.aniListId,
+        malId: range.malId
+      };
+    }
+  }
+  const verified = findVerifiedAnimeFranchise(itemOrIds);
+  if (verified) {
+    const { franchise } = verified;
+    const seasonSpec = franchise.seasons.find((sn) => sn.seasonNumber === s);
+    if (seasonSpec) {
+      return {
+        season: s,
+        episode: e,
+        absoluteNumber: seasonSpec.startAbsolute + e - 1,
+        tmdbId: franchise.tmdbId,
+        imdbId: franchise.imdbId,
+        kitsuId: seasonSpec.kitsuIds?.[0],
+        aniListId: seasonSpec.aniListIds?.[0],
+        malId: seasonSpec.malIds?.[0]
+      };
+    }
+    return {
+      season: s,
+      episode: e,
+      tmdbId: franchise.tmdbId,
+      imdbId: franchise.imdbId
+    };
+  }
+  return {
+    season: s,
+    episode: e,
+    tmdbId: cleanTmdb,
+    imdbId: itemOrIds.imdbId
+  };
+}
+var TMDB_IMAGE_BASE, APOTHECARY_DIARIES_CANONICAL, VERIFIED_ANIME_FRANCHISES, dynamicSeasonStructures, dynamicImdbToTmdb;
+var init_animeSeasonNormalizer = __esm({
+  "src/core/anime/animeSeasonNormalizer.ts"() {
+    init_types();
+    TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500";
+    APOTHECARY_DIARIES_CANONICAL = {
+      canonicalSeriesId: "anime-the-apothecary-diaries",
+      tmdbId: "220542",
+      imdbId: "tt26743760",
+      tvdbId: 431162,
+      tmdbEpisodeGroupId: "6782169d78cfcd77ed4e89be",
+      canonicalTitle: "Di\xE1rios de uma Apotec\xE1ria",
+      originalTitle: "\u85AC\u5C4B\u306E\u3072\u3068\u308A\u3054\u3068",
+      premiereYear: 2023,
+      aliases: [
+        "Di\xE1rios de uma Apotec\xE1ria",
+        "Diarios de uma Apotecaria",
+        "The Apothecary Diaries",
+        "Kusuriya no Hitorigoto",
+        "\u85AC\u5C4B\u306E\u3072\u3068\u308A\u3054\u3068",
+        "Drugstore Soliloquy",
+        "Los diarios de la boticaria",
+        "Les Carnets de l'Apothicaire"
+      ],
+      excludedAniListIds: [200929, 170508],
+      excludedKitsuIds: [50842, 48183],
+      excludedTitlePatterns: [
+        /bouhi\s+no\s+hihou/i,
+        /late\s+lady'?s\s+treasure/i,
+        /亡妃の秘宝/i,
+        /maomao\s+no\s+hitorigoto/i,
+        /maomao'?s\s+diaries/i,
+        /\b(?:ova|ona|specials?|especiais|the\s+movie|o\s+filme)\b/i
+      ],
+      seasons: [
+        {
+          seasonNumber: 1,
+          name: "Temporada 1",
+          episodeCount: 24,
+          startAbsolute: 1,
+          endAbsolute: 24,
+          airDate: "2023-10-22",
+          aniListIds: [161645],
+          malIds: [54492],
+          kitsuIds: [47083]
+        },
+        {
+          seasonNumber: 2,
+          name: "Temporada 2",
+          episodeCount: 24,
+          startAbsolute: 25,
+          endAbsolute: 48,
+          airDate: "2025-01-10",
+          aniListIds: [176301],
+          malIds: [58514],
+          kitsuIds: [48649]
+        },
+        {
+          seasonNumber: 3,
+          name: "Temporada 3",
+          episodeCount: 12,
+          startAbsolute: 49,
+          airDate: "2026-10-02",
+          aniListIds: [195516, 200927],
+          malIds: [61987, 62841],
+          kitsuIds: [50021, 50896],
+          futureCourAirDate: "2027-04-01"
+        }
+      ]
+    };
+    VERIFIED_ANIME_FRANCHISES = [
+      APOTHECARY_DIARIES_CANONICAL,
+      {
+        canonicalSeriesId: "anime-solo-leveling",
+        tmdbId: "127532",
+        imdbId: "tt21209876",
+        tmdbEpisodeGroupId: "67786ddbc11ee61dd874bc97",
+        canonicalTitle: "Solo Leveling",
+        originalTitle: "\u4FFA\u3060\u3051\u30EC\u30D9\u30EB\u30A2\u30C3\u30D7\u306A\u4EF6",
+        premiereYear: 2024,
+        aliases: ["Solo Leveling", "Ore dake Level Up na Ken", "\u4FFA\u3060\u3051\u30EC\u30D9\u30EB\u30A2\u30C3\u30D7\u306A\u4EF6"],
+        excludedTitlePatterns: [/reawakening/i, /\bmovie\b|\bfilme\b/i],
+        seasons: [
+          { seasonNumber: 1, name: "Temporada 1", episodeCount: 12, startAbsolute: 1, endAbsolute: 12, airDate: "2024-01-07", aniListIds: [151807] },
+          { seasonNumber: 2, name: "Temporada 2", episodeCount: 13, startAbsolute: 13, endAbsolute: 25, airDate: "2025-01-05", aniListIds: [176496] }
+        ]
+      },
+      {
+        canonicalSeriesId: "anime-frieren",
+        tmdbId: "209867",
+        imdbId: "tt22248376",
+        tmdbEpisodeGroupId: "679231eba8ce3489ceb57efc",
+        canonicalTitle: "Frieren: Beyond Journey's End",
+        originalTitle: "\u846C\u9001\u306E\u30D5\u30EA\u30FC\u30EC\u30F3",
+        premiereYear: 2023,
+        aliases: ["Frieren: Beyond Journey's End", "Sousou no Frieren", "Frieren e a Jornada para o Al\xE9m", "\u846C\u9001\u306E\u30D5\u30EA\u30FC\u30EC\u30F3"],
+        seasons: [
+          { seasonNumber: 1, name: "Temporada 1", episodeCount: 28, startAbsolute: 1, endAbsolute: 28, airDate: "2023-09-29", aniListIds: [154587] },
+          { seasonNumber: 2, name: "Temporada 2", episodeCount: 10, startAbsolute: 29, endAbsolute: 38, airDate: "2026-01-16", aniListIds: [182255] }
+        ]
+      },
+      {
+        canonicalSeriesId: "anime-dandadan",
+        tmdbId: "240411",
+        imdbId: "tt30217403",
+        tmdbEpisodeGroupId: "6867281200716e516c5e35b0",
+        canonicalTitle: "Dandadan",
+        originalTitle: "\u30C0\u30F3\u30C0\u30C0\u30F3",
+        premiereYear: 2024,
+        aliases: ["Dandadan", "Dan Da Dan", "\u30C0\u30F3\u30C0\u30C0\u30F3"],
+        seasons: [
+          { seasonNumber: 1, name: "Temporada 1", episodeCount: 12, startAbsolute: 1, endAbsolute: 12, airDate: "2024-10-04", aniListIds: [171018] },
+          { seasonNumber: 2, name: "Temporada 2", episodeCount: 12, startAbsolute: 13, endAbsolute: 24, airDate: "2025-07-04", aniListIds: [185660] }
+        ]
+      }
+    ];
+    dynamicSeasonStructures = /* @__PURE__ */ new Map();
+    dynamicImdbToTmdb = /* @__PURE__ */ new Map();
+  }
+});
+
 // src/core/tmdb/tmdbClient.ts
 function formatContentItem(raw, forcedType) {
   const isMovie = forcedType === "FILME" /* MOVIE */ || forcedType !== "S\xC9RIE" /* SERIES */ && (raw.media_type === "movie" || Boolean(raw.title && !raw.name));
@@ -1584,7 +2273,7 @@ function formatContentItem(raw, forcedType) {
   if (isAdult && !genres.includes("Adulto")) {
     genres.push("Adulto");
   }
-  const poster = raw.poster_path ? `${TMDB_IMAGE_BASE}${raw.poster_path}` : raw.backdrop_path ? `${TMDB_IMAGE_BASE}${raw.backdrop_path}` : "";
+  const poster = raw.poster_path ? `${TMDB_IMAGE_BASE2}${raw.poster_path}` : raw.backdrop_path ? `${TMDB_IMAGE_BASE2}${raw.backdrop_path}` : "";
   const backdrop = raw.backdrop_path ? `${TMDB_BACKDROP_BASE}${raw.backdrop_path}` : poster || "";
   return {
     id: `tmdb-${raw.id}`,
@@ -1647,6 +2336,13 @@ function sameCatalogWork(a, b) {
   const isAMovie = a.type === "FILME" /* MOVIE */ || a.mediaFormat === "movie";
   const isBMovie = b.type === "FILME" /* MOVIE */ || b.mediaFormat === "movie";
   if (isAMovie !== isBMovie) return false;
+  if (!isAMovie) {
+    const franA = findVerifiedAnimeFranchise(a);
+    const franB = findVerifiedAnimeFranchise(b);
+    if (franA && franB) {
+      return franA.franchise.canonicalSeriesId === franB.franchise.canonicalSeriesId;
+    }
+  }
   const isAAnime = a.type === "ANIME" /* ANIME */ || Boolean(a.genres?.some((g) => /anime|animação|animation/i.test(g)));
   const isBAnime = b.type === "ANIME" /* ANIME */ || Boolean(b.genres?.some((g) => /anime|animação|animation/i.test(g)));
   if (isAAnime !== isBAnime) return false;
@@ -1657,14 +2353,15 @@ function sameCatalogWork(a, b) {
   const titlesB = [b.title, b.originalTitle].filter(Boolean).map((value) => normalize(value));
   return titlesA.some((title) => title.length >= 3 && titlesB.includes(title));
 }
-var TMDB_API_KEY, TMDB_BASE_URL, TMDB_IMAGE_BASE, TMDB_BACKDROP_BASE, CINEMETA_BASE_URL, GENRE_MAP, TMDBClientService, tmdbService;
+var TMDB_API_KEY, TMDB_BASE_URL, TMDB_IMAGE_BASE2, TMDB_BACKDROP_BASE, CINEMETA_BASE_URL, GENRE_MAP, TMDBClientService, tmdbService;
 var init_tmdbClient = __esm({
   "src/core/tmdb/tmdbClient.ts"() {
     init_types();
     init_seriesSeasonMappingService();
+    init_animeSeasonNormalizer();
     TMDB_API_KEY = "468925ac3759d7adeb05b540cfd71cb8";
     TMDB_BASE_URL = "https://api.themoviedb.org/3";
-    TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500";
+    TMDB_IMAGE_BASE2 = "https://image.tmdb.org/t/p/w500";
     TMDB_BACKDROP_BASE = "https://image.tmdb.org/t/p/original";
     CINEMETA_BASE_URL = "https://v3-cinemeta.strem.io";
     GENRE_MAP = {
@@ -1696,12 +2393,142 @@ var init_tmdbClient = __esm({
       10767: "Talk Show",
       10768: "Guerra e Pol\xEDtica"
     };
-    TMDBClientService = class {
+    TMDBClientService = class _TMDBClientService {
       constructor() {
         this.imdbCache = /* @__PURE__ */ new Map();
         this.seasonEpisodesCache = /* @__PURE__ */ new Map();
         this.inFlightSeasonEpisodes = /* @__PURE__ */ new Map();
+        this.normalizedSeasonsCache = /* @__PURE__ */ new Map();
+        this.inFlightNormalizedSeasons = /* @__PURE__ */ new Map();
+        this.nonFlattenedShows = /* @__PURE__ */ new Set();
         this.alternativeTitlesCache = /* @__PURE__ */ new Map();
+      }
+      static {
+        this.COMPLETED_SEASON_CACHE_TTL_MS = 24 * 60 * 60 * 1e3;
+      }
+      static {
+        this.ONGOING_SEASON_CACHE_TTL_MS = 30 * 60 * 1e3;
+      }
+      invalidateSeasonCache(tvId) {
+        if (!tvId) {
+          this.normalizedSeasonsCache.clear();
+          this.seasonEpisodesCache.clear();
+          this.nonFlattenedShows.clear();
+          return;
+        }
+        const cleanId = String(tvId).trim().replace(/^tmdb-?/i, "");
+        this.normalizedSeasonsCache.delete(cleanId);
+        this.nonFlattenedShows.delete(cleanId);
+        for (const key of Array.from(this.seasonEpisodesCache.keys())) {
+          if (key.startsWith(`${cleanId}_s`)) {
+            this.seasonEpisodesCache.delete(key);
+          }
+        }
+      }
+      /**
+       * Resolve sistemicamente temporadas reais de séries/animes que o TMDB achata em Season 1,
+       * utilizando o Episode Group oficial do tipo 6 ("Seasons") com enriquecimento opcional do Cinemeta
+       * para títulos genéricos ("Episódio 55") e fallbacks resilientes.
+       */
+      async resolveNormalizedTvSeasons(tvId, preloadedTvData) {
+        const cleanId = String(tvId).trim().replace(/^tmdb-?/i, "");
+        if (!cleanId || !/^\d+$/.test(cleanId)) return null;
+        const cached = this.normalizedSeasonsCache.get(cleanId);
+        if (cached) {
+          const ttl = cached.hasOngoingOrFutureEpisodes ? _TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS : _TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+          if (Date.now() - cached.fetchedAt < ttl) {
+            return cached;
+          }
+        }
+        if (!preloadedTvData && this.nonFlattenedShows.has(cleanId)) {
+          return null;
+        }
+        if (this.inFlightNormalizedSeasons.has(cleanId)) {
+          return this.inFlightNormalizedSeasons.get(cleanId);
+        }
+        const workPromise = (async () => {
+          try {
+            let tvData = preloadedTvData;
+            if (!tvData || !tvData.episode_groups) {
+              try {
+                tvData = await this.request(`/tv/${cleanId}?append_to_response=external_ids,episode_groups`, 8e3);
+              } catch {
+              }
+            }
+            const imdbId = tvData?.external_ids?.imdb_id || this.imdbCache.get(cleanId) || resolveCanonicalAnimeEntry({ tmdbId: cleanId })?.imdbId;
+            if (imdbId) {
+              this.imdbCache.set(cleanId, imdbId);
+            }
+            const shouldSplit = tvData ? shouldUseTmdbEpisodeGroupSplitting(tvData) : isKnownFlattenedTmdbShow(cleanId);
+            if (!shouldSplit && !isKnownFlattenedTmdbShow(cleanId)) {
+              if (tvData) {
+                this.nonFlattenedShows.add(cleanId);
+              }
+              return null;
+            }
+            let normalized = null;
+            const chosenGroup = selectCanonicalSeasonEpisodeGroup(tvData?.episode_groups?.results, cleanId);
+            if (chosenGroup) {
+              try {
+                const groupData = await this.request(`/tv/episode_group/${chosenGroup.id}`, 9e3);
+                const rawGroups = Array.isArray(groupData?.groups) ? groupData.groups : [];
+                const needsTitleEnrichment = rawGroups.some(
+                  (g) => Array.isArray(g?.episodes) && g.episodes.some(
+                    (ep) => ep.season_number !== 0 && (!ep.name || isGenericEpisodeTitle(ep.name))
+                  )
+                );
+                let cinemetaVideos;
+                if (needsTitleEnrichment && imdbId) {
+                  const cineMeta = await this.getCinemetaMeta("series", imdbId, 4500);
+                  cinemetaVideos = cineMeta?.videos;
+                }
+                normalized = normalizeTmdbEpisodeGroupResponse(cleanId, groupData, {
+                  imdbId,
+                  cinemetaVideos
+                });
+              } catch (err) {
+                console.warn(`[TMDB] Falha ao carregar Episode Group ${chosenGroup.id} (TV ${cleanId}):`, err);
+              }
+            }
+            if (!normalized && isKnownFlattenedTmdbShow(cleanId) && imdbId) {
+              try {
+                const cineMeta = await this.getCinemetaMeta("series", imdbId, 5500);
+                if (cineMeta?.videos && cineMeta.videos.length > 0) {
+                  normalized = normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, {
+                    tmdbId: cleanId,
+                    imdbId
+                  });
+                }
+              } catch {
+              }
+            }
+            if (!normalized && isKnownFlattenedTmdbShow(cleanId)) {
+              try {
+                const flatSeason1 = await this.request(`/tv/${cleanId}/season/1`, 9e3);
+                if (Array.isArray(flatSeason1?.episodes) && flatSeason1.episodes.length > 0) {
+                  normalized = sliceFlatEpisodesByCanonicalSeasons(cleanId, flatSeason1.episodes);
+                }
+              } catch {
+              }
+            }
+            if (normalized && normalized.seasons.length > 0) {
+              this.normalizedSeasonsCache.set(cleanId, normalized);
+              const ttlMs = normalized.hasOngoingOrFutureEpisodes ? _TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS : _TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+              const nowTs = Date.now();
+              for (const [sKey, eps] of Object.entries(normalized.episodesBySeason)) {
+                if (Array.isArray(eps) && eps.length > 0) {
+                  this.seasonEpisodesCache.set(`${cleanId}_s${sKey}`, { eps, timestamp: nowTs, ttlMs });
+                }
+              }
+              return normalized;
+            }
+            return null;
+          } finally {
+            this.inFlightNormalizedSeasons.delete(cleanId);
+          }
+        })();
+        this.inFlightNormalizedSeasons.set(cleanId, workPromise);
+        return workPromise;
       }
       async request(endpoint, timeoutMs = 8e3, signal) {
         const url = `${TMDB_BASE_URL}${endpoint}${endpoint.includes("?") ? "&" : "?"}api_key=${TMDB_API_KEY}&language=pt-BR`;
@@ -2227,7 +3054,8 @@ var init_tmdbClient = __esm({
       async getDetails(id, type, mediaFormat) {
         const isMovie = mediaFormat === "movie" || mediaFormat !== "series" && type === "FILME" /* MOVIE */;
         const path7 = isMovie ? `/movie/${id}` : `/tv/${id}`;
-        const data = await this.request(`${path7}?append_to_response=credits,external_ids,recommendations,similar,alternative_titles,translations`);
+        const appendFields = isMovie ? "credits,external_ids,recommendations,similar,alternative_titles,translations" : "credits,external_ids,recommendations,similar,alternative_titles,translations,episode_groups";
+        const data = await this.request(`${path7}?append_to_response=${appendFields}`);
         const altTitles = [];
         if (data.alternative_titles) {
           const list = isMovie ? data.alternative_titles.titles : data.alternative_titles.results;
@@ -2247,16 +3075,32 @@ var init_tmdbClient = __esm({
             }
           });
         }
+        const cleanIdForEra = String(id).trim().replace(/^tmdb-?/i, "");
+        const canonicalAnime = !isMovie ? resolveCanonicalAnimeEntry({
+          tmdbId: cleanIdForEra,
+          imdbId: data.external_ids?.imdb_id,
+          title: data.name || data.title,
+          originalTitle: data.original_name || data.original_title,
+          type,
+          mediaFormat
+        }) : null;
+        if (canonicalAnime?.aliases) {
+          canonicalAnime.aliases.forEach((a) => altTitles.push(a));
+        }
         const uniqueAltTitles = Array.from(new Set(altTitles));
         data.alternateTitles = uniqueAltTitles;
         data.knownAliases = uniqueAltTitles;
         if (data.homepage) data.homepage = data.homepage;
         if (Array.isArray(data.networks)) data.networks = data.networks;
         const formatted = formatContentItem(data, type);
-        const imdbId = data.external_ids?.imdb_id;
+        const imdbId = data.external_ids?.imdb_id || canonicalAnime?.imdbId;
         if (imdbId) {
           formatted.imdbId = imdbId;
           this.imdbCache.set(String(id), imdbId);
+          this.imdbCache.set(cleanIdForEra, imdbId);
+        }
+        if (canonicalAnime?.kitsuId) {
+          formatted.kitsuId = canonicalAnime.kitsuId;
         }
         const cast = (data.credits?.cast || []).slice(0, 5).map((c) => c.name);
         formatted.cast = cast;
@@ -2269,7 +3113,14 @@ var init_tmdbClient = __esm({
         }
         let seasonsCount = data.number_of_seasons || data.seasons?.length || 1;
         let seasons = Array.isArray(data.seasons) ? [...data.seasons] : void 0;
-        const cleanIdForEra = String(id).trim().replace(/^tmdb-?/i, "");
+        if (!isMovie && (shouldUseTmdbEpisodeGroupSplitting(data) || isKnownFlattenedTmdbShow(cleanIdForEra))) {
+          const normalizedSeasons = await this.resolveNormalizedTvSeasons(cleanIdForEra, data);
+          if (normalizedSeasons && normalizedSeasons.seasons.length > 0) {
+            seasons = normalizedSeasons.seasons;
+            seasonsCount = normalizedSeasons.seasons.length;
+            formatted.seasonsCount = seasonsCount;
+          }
+        }
         if (cleanIdForEra === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId || formatted.imdbId === DOCTOR_WHO_CANONICAL.MODERN_2005.imdbId) {
           seasonsCount = Math.max(seasonsCount, DOCTOR_WHO_CANONICAL.MODERN_2005.presentationSeasonsCount);
           formatted.seasonsCount = seasonsCount;
@@ -2395,7 +3246,8 @@ var init_tmdbClient = __esm({
         const cacheKey = `${cleanId}_s${seasonNumber}`;
         const cached = this.seasonEpisodesCache.get(cacheKey);
         const now = Date.now();
-        if (cached && now - cached.timestamp < 24 * 60 * 60 * 1e3 && cached.eps.length > 0) {
+        const cachedTtl = cached?.ttlMs ?? _TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+        if (cached && now - cached.timestamp < cachedTtl && cached.eps.length > 0) {
           return cached.eps;
         }
         if (this.inFlightSeasonEpisodes.has(cacheKey)) {
@@ -2403,6 +3255,18 @@ var init_tmdbClient = __esm({
         }
         const fetchPromise = (async () => {
           try {
+            if (this.normalizedSeasonsCache.has(cleanId) || isKnownFlattenedTmdbShow(cleanId)) {
+              const normalized = await this.resolveNormalizedTvSeasons(cleanId);
+              if (normalized) {
+                const seasonEps = normalized.episodesBySeason[seasonNumber] || [];
+                if (seasonEps.length > 0) {
+                  const ttlMs = normalized.hasOngoingOrFutureEpisodes ? _TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS : _TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+                  this.seasonEpisodesCache.set(cacheKey, { eps: seasonEps, timestamp: Date.now(), ttlMs });
+                  return seasonEps;
+                }
+                return [];
+              }
+            }
             if (cleanId === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId && seasonNumber >= 14) {
               const prodMapping = seriesSeasonMappingService.mapPresentationToProductionSeason(seasonNumber);
               try {
@@ -2410,10 +3274,11 @@ var init_tmdbClient = __esm({
                 if (prodData && Array.isArray(prodData.episodes) && prodData.episodes.length > 0) {
                   const mapped2 = prodData.episodes.map((ep) => ({
                     id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
+                    season: seasonNumber,
                     number: ep.episode_number,
                     title: ep.name || `Epis\xF3dio ${ep.episode_number}`,
                     description: ep.overview || "Sinopse oficial deste epis\xF3dio n\xE3o informada.",
-                    image: ep.still_path ? `${TMDB_IMAGE_BASE}${ep.still_path}` : "",
+                    image: ep.still_path ? `${TMDB_IMAGE_BASE2}${ep.still_path}` : "",
                     stillPath: ep.still_path,
                     airDate: ep.air_date,
                     releaseDate: ep.air_date
@@ -2428,6 +3293,7 @@ var init_tmdbClient = __esm({
               if (fallbackEps.length > 0) {
                 const mapped2 = fallbackEps.map((ep) => ({
                   id: ep.id,
+                  season: seasonNumber,
                   number: ep.number,
                   title: ep.title,
                   description: ep.description,
@@ -2442,26 +3308,43 @@ var init_tmdbClient = __esm({
             const data = await this.request(`/tv/${cleanId}/season/${seasonNumber}`, 9e3);
             const mapped = (data.episodes || []).map((ep) => ({
               id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
+              season: seasonNumber,
               number: ep.episode_number,
               title: ep.name || `Epis\xF3dio ${ep.episode_number}`,
               description: ep.overview || "Sinopse oficial deste epis\xF3dio n\xE3o informada.",
-              image: ep.still_path ? `${TMDB_IMAGE_BASE}${ep.still_path}` : "",
+              image: ep.still_path ? `${TMDB_IMAGE_BASE2}${ep.still_path}` : "",
               stillPath: ep.still_path,
               airDate: ep.air_date,
               releaseDate: ep.air_date
             }));
+            if (seasonNumber === 1 && mapped.length >= 25 && !this.nonFlattenedShows.has(cleanId)) {
+              const normalized = await this.resolveNormalizedTvSeasons(cleanId);
+              if (normalized && normalized.episodesBySeason[1]?.length) {
+                return normalized.episodesBySeason[1];
+              }
+            }
             if (mapped.length > 0) {
-              this.seasonEpisodesCache.set(cacheKey, { eps: mapped, timestamp: Date.now() });
+              const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+              const hasFuture = mapped.some((e) => !e.airDate || e.airDate > todayStr);
+              const ttlMs = hasFuture ? _TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS : _TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+              this.seasonEpisodesCache.set(cacheKey, { eps: mapped, timestamp: Date.now(), ttlMs });
               return mapped;
             }
             return [];
           } catch (err) {
             console.warn(`Erro ao carregar epis\xF3dios da T${seasonNumber} (TMDB ID ${cleanId}):`, err);
+            if (seasonNumber >= 2 && !this.nonFlattenedShows.has(cleanId)) {
+              const normalized = await this.resolveNormalizedTvSeasons(cleanId);
+              if (normalized?.episodesBySeason[seasonNumber]?.length) {
+                return normalized.episodesBySeason[seasonNumber];
+              }
+            }
             if (cleanId === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId && seasonNumber >= 14) {
               const fallbackEps = seriesSeasonMappingService.getVerifiedSeasonEpisodes(seasonNumber);
               if (fallbackEps.length > 0) {
                 const mapped = fallbackEps.map((ep) => ({
                   id: ep.id,
+                  season: seasonNumber,
                   number: ep.number,
                   title: ep.title,
                   description: ep.description,
@@ -2481,19 +3364,15 @@ var init_tmdbClient = __esm({
               if (imdbId) {
                 const cineMeta = await this.getCinemetaMeta("series", imdbId);
                 if (cineMeta?.videos) {
-                  const filtered = cineMeta.videos.filter((v) => v.season === seasonNumber);
-                  if (filtered.length > 0) {
-                    const cineMapped = filtered.map((v) => ({
-                      id: v.id || `${imdbId}:${v.season}:${v.number}`,
-                      number: v.number,
-                      title: v.name || v.title || `Epis\xF3dio ${v.number}`,
-                      description: v.overview || v.description || "Sinopse oficial via cat\xE1logo Stremio Cinemeta.",
-                      image: v.thumbnail || "",
-                      airDate: v.released,
-                      releaseDate: v.released
-                    }));
-                    this.seasonEpisodesCache.set(cacheKey, { eps: cineMapped, timestamp: Date.now() });
-                    return cineMapped;
+                  const normalizedCine = normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, {
+                    tmdbId: cleanId,
+                    imdbId
+                  });
+                  const cineSeasonEps = normalizedCine?.episodesBySeason[seasonNumber];
+                  if (cineSeasonEps && cineSeasonEps.length > 0) {
+                    const ttlMs = normalizedCine?.hasOngoingOrFutureEpisodes ? _TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS : _TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+                    this.seasonEpisodesCache.set(cacheKey, { eps: cineSeasonEps, timestamp: Date.now(), ttlMs });
+                    return cineSeasonEps;
                   }
                 }
               }
@@ -2515,17 +3394,10 @@ var init_tmdbClient = __esm({
         }
         const cineMeta = await this.getCinemetaMeta("series", imdbId);
         if (cineMeta?.videos) {
-          const filtered = cineMeta.videos.filter((v) => v.season === seasonNumber);
-          if (filtered.length > 0) {
-            return filtered.map((v) => ({
-              id: v.id || `${imdbId}:${v.season}:${v.number}`,
-              number: v.number,
-              title: v.name || v.title || `Epis\xF3dio ${v.number}`,
-              description: v.overview || v.description || "Sinopse oficial via cat\xE1logo Stremio Cinemeta.",
-              image: v.thumbnail || "",
-              airDate: v.released,
-              releaseDate: v.released
-            }));
+          const normalizedCine = normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, { imdbId });
+          const seasonEps = normalizedCine?.episodesBySeason[seasonNumber];
+          if (seasonEps && seasonEps.length > 0) {
+            return seasonEps;
           }
         }
         return [];
@@ -2540,7 +3412,7 @@ var init_tmdbClient = __esm({
           const data = await this.request(`/search/person?query=${encodeURIComponent(trimmed)}&include_adult=false`, 8e3, signal);
           const results = data?.results || [];
           return results.map((r) => {
-            const profileImg = r.profile_path ? `${TMDB_IMAGE_BASE}${r.profile_path}` : "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300";
+            const profileImg = r.profile_path ? `${TMDB_IMAGE_BASE2}${r.profile_path}` : "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300";
             const knownForTitles = (r.known_for || []).map((k) => k.title || k.name).filter(Boolean);
             return {
               id: r.id,
@@ -2568,7 +3440,7 @@ var init_tmdbClient = __esm({
         try {
           const data = await this.request(`/person/${cleanId}`, 8e3, signal);
           if (!data || !data.id) return null;
-          const profileImg = data.profile_path ? `${TMDB_IMAGE_BASE}${data.profile_path}` : "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300";
+          const profileImg = data.profile_path ? `${TMDB_IMAGE_BASE2}${data.profile_path}` : "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300";
           return {
             id: data.id,
             name: data.name,
@@ -2631,7 +3503,7 @@ var init_tmdbClient = __esm({
         try {
           const endpoint = isMovie ? `/movie/${id}/images` : `/tv/${id}/images`;
           const data = await this.request(`${endpoint}?include_image_language=pt,en,null,es,fr,it,de,ja`);
-          const posters = (data?.posters || []).map((p) => `${TMDB_IMAGE_BASE}${p.file_path}`);
+          const posters = (data?.posters || []).map((p) => `${TMDB_IMAGE_BASE2}${p.file_path}`);
           const backdrops = (data?.backdrops || []).map((b) => `${TMDB_BACKDROP_BASE}${b.file_path}`);
           return { posters, backdrops };
         } catch {
@@ -4694,6 +5566,16 @@ var init_streamValidator = __esm({
           );
           return !integrity.valid;
         }
+      },
+      // 10. Diários de uma Apotecária (The Apothecary Diaries / Kusuriya no Hitorigoto / tt26743760 / 220542)
+      // Isola estritamente a série TV de curtas ONA/especiais (Maomao no Hitorigoto), do filme (Bouhi no Hihou) e de animes homônimos
+      {
+        targetPattern: /apothecary\s+diaries|kusuriya\s+no\s+hitorigoto|di[aá]rios\s+de\s+uma\s+apotec[aá]ria|薬屋のひとりごと|tt26743760|\b220542\b/i,
+        rejectStream: (s, _rawCandidates = [], episodeParams) => {
+          if (!episodeParams || episodeParams.season <= 0) return false;
+          const text2 = `${s.name || ""} ${s.title || ""} ${s.description || ""} ${s.url || ""}`.toLowerCase();
+          return /maomao\s+no\s+hitorigoto|maomao'?s\s+diaries/i.test(text2) || /bouhi\s+no\s+hihou|late\s+lady'?s\s+treasure|亡妃の秘宝/i.test(text2) || /raven\s+of\s+the\s+inner\s+palace|koukyuu\s+no\s+karasu/i.test(text2) || /\bs0?0e\d+\b/i.test(text2) || /\b(?:the\s+movie|o\s+filme|gekijouban)\b/i.test(text2);
+        }
       }
     ];
     StreamValidator = class {
@@ -4829,7 +5711,7 @@ var init_streamValidator = __esm({
        */
       isStreamMatchingEpisode(stream, episodeParams) {
         if (!episodeParams) return true;
-        const { season, episode } = episodeParams;
+        const { season, episode, absoluteEpisode } = episodeParams;
         const streamTitle = (stream.title || "").trim();
         const streamName = (stream.name || "").trim();
         const streamDesc = (stream.description || "").trim();
@@ -4850,9 +5732,12 @@ var init_streamValidator = __esm({
         const absMatch = text2.match(/\((?:ep|episode)\.?\s*(\d+)\)/i);
         if (absMatch && season > 1) {
           const absEp = parseInt(absMatch[1], 10);
-          if (absEp < episode || episode === 1 && absEp === 1) {
-            console.warn(`[StreamValidator] Stream rejeitado por epis\xF3dio absoluto da T1 em requisi\xE7\xE3o da T${season}: ${streamTitle}`);
-            return false;
+          const matchesExpectedAbsolute = typeof absoluteEpisode === "number" && absEp === absoluteEpisode;
+          if (!matchesExpectedAbsolute) {
+            if (absEp < episode || episode === 1 && absEp === 1 || typeof absoluteEpisode === "number" && absEp !== episode) {
+              console.warn(`[StreamValidator] Stream rejeitado por epis\xF3dio absoluto divergente (Ep. ${absEp}) em requisi\xE7\xE3o da T${season}E${episode}: ${streamTitle}`);
+              return false;
+            }
           }
         }
         const seMatches = Array.from(text2.matchAll(/\b(?:s|t)0*(\d{1,2})[\s·._-]*ep?0*(\d{1,4})\b/gi));
@@ -4899,6 +5784,29 @@ var init_streamValidator = __esm({
           console.warn(`[StreamValidator] Stream da Temporada 2 rejeitado para requisi\xE7\xE3o da Temporada 1: ${streamTitle}`);
           return false;
         }
+        if (!hasExactMatch) {
+          const ordSeasonMatches = Array.from(text2.matchAll(/\b(\d{1,2})(?:(?:st|nd|rd|th)\s+season|[ªa°º]\s*temporada)\b/gi));
+          for (const om of ordSeasonMatches) {
+            const declaredSeason = parseInt(om[1], 10);
+            if (declaredSeason > 0 && declaredSeason <= 50 && declaredSeason !== season) {
+              console.warn(`[StreamValidator] Stream da Temporada ${declaredSeason} rejeitado para requisi\xE7\xE3o da Temporada ${season}: ${streamTitle}`);
+              return false;
+            }
+          }
+        }
+        if (!hasExactMatch && streamTitle) {
+          const primaryLine = streamTitle.split("\n")[0] || "";
+          const fansubMatch = primaryLine.match(/(?:^|[^\d])\s-\s0*(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|1080p|720p|480p|2160p|web|mkv|mp4|$))/i);
+          if (fansubMatch && !/\d+\s*-\s*\d+/.test(primaryLine.slice(Math.max(0, (fansubMatch.index || 0) - 4), (fansubMatch.index || 0) + fansubMatch[0].length + 4))) {
+            const titleEp = parseInt(fansubMatch[1], 10);
+            const matchesRel = titleEp === episode;
+            const matchesAbs = typeof absoluteEpisode === "number" && titleEp === absoluteEpisode;
+            if (!matchesRel && !matchesAbs) {
+              console.warn(`[StreamValidator] Release fansub com epis\xF3dio divergente [Ep ${titleEp} vs T${season}E${episode}${absoluteEpisode ? ` / abs ${absoluteEpisode}` : ""}]: ${primaryLine}`);
+              return false;
+            }
+          }
+        }
         const pathSegments = urlPath.split("/").filter(Boolean);
         let filename = pathSegments.pop() || "";
         if (filename.toLowerCase().endsWith(".m3u8") && pathSegments.length > 0) {
@@ -4906,6 +5814,7 @@ var init_streamValidator = __esm({
         }
         if (filename) {
           let fileEp = null;
+          let isExplicitSeasonEpisodeFile = false;
           const opMatch = filename.match(/\b(?:op|one[-_ ]?piece)[-_ ]*0*(\d{1,4})\b/i);
           const seMatch = filename.match(/\b(?:s|t)0*(\d{1,2})[-_ ]*(?:e|ep)0*(\d{1,4})\b/i);
           const epPrefixMatch = filename.match(/\b(?:ep|episode)[-_ ]*0*(\d{1,4})\b/i);
@@ -4913,6 +5822,7 @@ var init_streamValidator = __esm({
           if (opMatch) {
             fileEp = parseInt(opMatch[1], 10);
           } else if (seMatch) {
+            isExplicitSeasonEpisodeFile = true;
             const fileSeason = parseInt(seMatch[1], 10);
             fileEp = parseInt(seMatch[2], 10);
             if (fileSeason !== season) {
@@ -4927,9 +5837,13 @@ var init_streamValidator = __esm({
               fileEp = num;
             }
           }
-          if (fileEp !== null && fileEp !== episode) {
-            console.warn(`[StreamValidator] Stream rejeitado por epis\xF3dio divergente no arquivo [Arq: Ep ${fileEp} vs Requisitado: Ep ${episode}]: ${filename}`);
-            return false;
+          if (fileEp !== null) {
+            const matchesRelative = fileEp === episode;
+            const matchesAbsolute = !isExplicitSeasonEpisodeFile && typeof absoluteEpisode === "number" && fileEp === absoluteEpisode;
+            if (!matchesRelative && !matchesAbsolute) {
+              console.warn(`[StreamValidator] Stream rejeitado por epis\xF3dio divergente no arquivo [Arq: Ep ${fileEp} vs Requisitado: Ep ${episode}${absoluteEpisode ? ` / abs ${absoluteEpisode}` : ""}]: ${filename}`);
+              return false;
+            }
           }
         }
         return true;
@@ -12711,6 +13625,7 @@ var init_providerRegistry = __esm({
     init_LruCache();
     init_sourceMemory();
     init_sourceReadiness();
+    init_animeSeasonNormalizer();
     localEngineCache = { active: false, lastCheck: 0 };
     DEFAULT_PROVIDERS = [
       {
@@ -13456,6 +14371,26 @@ var init_providerRegistry = __esm({
           ...id.alternateTitles || [],
           ...id.knownAliases || []
         ];
+        if (type !== "movie" && !isNonSeriesAnimeEntry({ id: rawTargetId, tmdbId: tmdbNum, imdbId: imdbStr, title: targetTitle, originalTitle, mediaFormat: "series" })) {
+          const canonicalAnime = resolveCanonicalAnimeEntry({
+            id: rawTargetId,
+            tmdbId: tmdbNum || void 0,
+            imdbId: imdbStr || void 0,
+            title: targetTitle,
+            originalTitle,
+            alternateTitles,
+            mediaFormat: "series"
+          });
+          if (canonicalAnime) {
+            if (!tmdbNum && canonicalAnime.tmdbId) tmdbNum = canonicalAnime.tmdbId;
+            if (!imdbStr && canonicalAnime.imdbId) imdbStr = canonicalAnime.imdbId;
+            if (canonicalAnime.aliases) {
+              for (const alias of canonicalAnime.aliases) {
+                if (!alternateTitles.includes(alias)) alternateTitles.push(alias);
+              }
+            }
+          }
+        }
         const candidateIds = [rawTargetId, imdbStr, tmdbNum ? `tmdb-${tmdbNum}` : "", tmdbNum].filter(Boolean);
         for (const cid of candidateIds) {
           if (!alternateTitles.includes(cid)) alternateTitles.push(cid);
@@ -13674,13 +14609,21 @@ var init_providerRegistry = __esm({
           year: id.year || openItem?.year || catalogItem?.year || 0,
           originalTitle: id.originalTitle || openItem?.originalTitle || catalogItem?.originalTitle,
           image: openItem?.image || "",
-          tmdbId: id.tmdbId ? String(id.tmdbId) : void 0,
+          tmdbId: tmdbNum || (id.tmdbId ? String(id.tmdbId) : void 0),
           imdbId: imdbStr || id.imdbId,
           genres: openItem?.genres || [],
           alternateTitles,
           knownAliases: alternateTitles
         };
-        const identity = canonicalIdentityService.buildIdentity(itemTarget, episode);
+        const epCoords = episode && (type === "series" || type === "anime") ? resolveCanonicalEpisodeCoordinates(itemTarget, episode.season, episode.episode) : void 0;
+        const enrichedEpisode = episode ? { ...episode, absoluteEpisode: epCoords?.absoluteNumber } : void 0;
+        if (epCoords?.kitsuId && episode && (type === "series" || type === "anime")) {
+          const kitsuSeasonEpId = `kitsu:${epCoords.kitsuId}:${episode.episode}`;
+          if (!altIds.includes(kitsuSeasonEpId)) {
+            altIds.unshift(kitsuSeasonEpId);
+          }
+        }
+        const identity = canonicalIdentityService.buildIdentity(itemTarget, enrichedEpisode);
         const remembered = await Promise.race([
           getRememberedSources({
             canonicalId: identity.canonicalId || "",
@@ -13764,7 +14707,7 @@ var init_providerRegistry = __esm({
                   const s = { ...item, title: sTitle };
                   if (addon.id === "fenixflix-animes" && /🐉\s*Malfoy/i.test(s.title || "")) continue;
                   if (s.ytId || s.url && (s.url.includes("youtube.com") || s.url.includes("youtu.be"))) continue;
-                  if (streamValidator.isStreamMatchingTargetTitle(s, targetTitle, originalTitle, alternateTitles, episode)) {
+                  if (streamValidator.isStreamMatchingTargetTitle(s, targetTitle, originalTitle, alternateTitles, enrichedEpisode)) {
                     const conf = sourceConfidenceEngine.evaluate(s, identity);
                     if (conf.isMatch) {
                       return true;
@@ -13787,7 +14730,7 @@ var init_providerRegistry = __esm({
                 return null;
               });
               rawResponse = res;
-              const secondaryCandidates = (primaryQueryId === stremioId ? altIds : [stremioId, ...altIds.filter((a) => a !== `tmdb:${tmdbNum}` && a !== tmdbNum)]).slice(0, 2);
+              const secondaryCandidates = (primaryQueryId === stremioId ? altIds : [stremioId, ...altIds.filter((a) => a !== `tmdb:${tmdbNum}` && a !== tmdbNum)]).slice(0, 3);
               if ((!res || !res.streams || !hasMatchingStreams(res.streams)) && secondaryCandidates.length > 0 && !activeSignal?.aborted && !this.isCancelled(effectiveCacheKey)) {
                 for (const altBase of secondaryCandidates) {
                   const remainingBudget = addonTimeout - (Date.now() - startProviderTime);
@@ -13987,7 +14930,7 @@ var init_providerRegistry = __esm({
               if (Array.isArray(result) && result.length > 0) {
                 collectedFromAddons.push(...result);
                 const combinedInterim = [...streams, ...collectedFromAddons];
-                const cleanInterim = streamValidator.filterCleanStreams(combinedInterim, targetTitle, originalTitle, alternateTitles, episode).filter((s) => sourceConfidenceEngine.evaluate(s, identity).isMatch);
+                const cleanInterim = streamValidator.filterCleanStreams(combinedInterim, targetTitle, originalTitle, alternateTitles, enrichedEpisode).filter((s) => sourceConfidenceEngine.evaluate(s, identity).isMatch);
                 if (cleanInterim.length > 0) {
                   const engineOnline = localEngineCache.active;
                   const hasWebReady = cleanInterim.some((s) => !s.isTorrent && !s.url?.includes("127.0.0.1:11470") && !s.url?.includes("localhost:11470") || engineOnline);
@@ -14033,7 +14976,7 @@ var init_providerRegistry = __esm({
                 }
                 if (!options?.isRetryAttempt) {
                   const engineOnline = localEngineCache.active;
-                  const cleanInterim = streamValidator.filterCleanStreams([...streams, ...collectedFromAddons], targetTitle, originalTitle, alternateTitles, episode).filter((s) => sourceConfidenceEngine.evaluate(s, identity).isMatch);
+                  const cleanInterim = streamValidator.filterCleanStreams([...streams, ...collectedFromAddons], targetTitle, originalTitle, alternateTitles, enrichedEpisode).filter((s) => sourceConfidenceEngine.evaluate(s, identity).isMatch);
                   const readySources = cleanInterim.filter((s) => isSourceTechnicallyPlayable(s) && (!s.isTorrent || engineOnline));
                   if (readySources.length >= 6) {
                     if (interval) clearInterval(interval);
@@ -14054,7 +14997,7 @@ var init_providerRegistry = __esm({
         mediaLoadingTracker.transition(rawTargetId, "VALIDATING_SOURCES", {
           rawStreamCount: streams.length
         });
-        const cleanStreams = streamValidator.filterCleanStreams(streams, targetTitle, originalTitle, alternateTitles, episode).filter((s) => {
+        const cleanStreams = streamValidator.filterCleanStreams(streams, targetTitle, originalTitle, alternateTitles, enrichedEpisode).filter((s) => {
           const conf = sourceConfidenceEngine.evaluate(s, identity);
           if (!conf.isMatch) return false;
           if (s.ytId) return false;
@@ -16054,6 +16997,7 @@ var init_aniListClient = __esm({
   "src/core/anilist/aniListClient.ts"() {
     init_types();
     init_LruCache();
+    init_animeSeasonNormalizer();
     GRAPHQL_ENDPOINT = "https://graphql.anilist.co";
     CACHE_TTL_MS = 15 * 60 * 1e3;
     AniListClient = class _AniListClient {
@@ -16123,17 +17067,53 @@ var init_aniListClient = __esm({
         const poster = media2.coverImage?.extraLarge || media2.coverImage?.large || media2.coverImage?.medium || "";
         const backdrop = media2.bannerImage || poster;
         const rating = media2.averageScore ? Number((media2.averageScore / 10).toFixed(1)) : 8;
+        const baseAliases = Array.from(new Set(
+          [media2.title.english, media2.title.romaji, media2.title.native, ...media2.synonyms || []].filter((v) => Boolean(v && v.trim())).map((v) => v.trim())
+        ));
         const genres = Array.from(/* @__PURE__ */ new Set(["Anime", ...media2.genres || []]));
         const cleanDesc = (media2.description || "").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").trim();
-        const episodeCount = media2.episodes || (isMovie ? 1 : 12);
+        const isNonSeries = isNonSeriesAnimeEntry({
+          format: media2.format,
+          aniListId: media2.id,
+          title: mainTitle,
+          originalTitle: origTitle
+        });
+        const canonical = !isNonSeries ? resolveCanonicalAnimeEntry({
+          aniListId: media2.id,
+          malId: media2.idMal || void 0,
+          title: mainTitle,
+          originalTitle: origTitle,
+          alternateTitles: baseAliases,
+          format: media2.format
+        }) : null;
+        const mergedAliases = Array.from(/* @__PURE__ */ new Set([
+          ...baseAliases,
+          ...canonical?.aliases || []
+        ]));
         const releaseYear = media2.seasonYear || media2.startDate?.year || (/* @__PURE__ */ new Date()).getFullYear();
         const formattedDate = media2.startDate?.year ? `${media2.startDate.year}-${String(media2.startDate.month || 1).padStart(2, "0")}-${String(media2.startDate.day || 1).padStart(2, "0")}` : `${releaseYear}-01-01`;
-        const episodes2 = isMovie ? void 0 : Array.from({ length: Math.min(episodeCount, 1500) }, (_, idx) => {
+        const isNotYetReleased = media2.status === "NOT_YET_RELEASED";
+        const defaultSeason = canonical?.defaultSeason || 1;
+        let publishedEpisodeCount = 0;
+        if (!isMovie && !isNotYetReleased) {
+          if (media2.status === "RELEASING" && media2.nextAiringEpisode?.episode && media2.nextAiringEpisode.episode > 0) {
+            publishedEpisodeCount = Math.max(0, media2.nextAiringEpisode.episode - 1);
+          } else {
+            publishedEpisodeCount = media2.episodes || 12;
+          }
+        }
+        const episodes2 = isMovie ? void 0 : Array.from({ length: Math.min(publishedEpisodeCount, 1500) }, (_, idx) => {
           const epNum = idx + 1;
+          const coords = canonical ? resolveCanonicalEpisodeCoordinates(
+            { tmdbId: canonical.tmdbId, imdbId: canonical.imdbId, aniListId: media2.id },
+            defaultSeason,
+            epNum
+          ) : void 0;
           return {
-            id: `ep-${media2.id}-${epNum}`,
+            id: `ep-${media2.id}-${defaultSeason}-${epNum}`,
             number: epNum,
-            season: 1,
+            season: defaultSeason,
+            absoluteNumber: coords?.absoluteNumber,
             title: `Epis\xF3dio ${epNum}`,
             description: `Epis\xF3dio ${epNum} de ${mainTitle}`,
             image: poster,
@@ -16143,11 +17123,16 @@ var init_aniListClient = __esm({
         });
         return {
           id: `anilist-${media2.id}`,
-          canonicalId: `anime:anilist:${media2.id}`,
+          canonicalId: canonical?.imdbId ? `anime:imdb:${canonical.imdbId}` : `anime:anilist:${media2.id}`,
+          tmdbId: canonical?.tmdbId,
+          imdbId: canonical?.imdbId,
+          kitsuId: canonical?.kitsuId,
           aniListId: media2.id,
           malId: media2.idMal || void 0,
           title: mainTitle,
           originalTitle: origTitle,
+          alternateTitles: mergedAliases,
+          knownAliases: mergedAliases,
           type: "ANIME" /* ANIME */,
           mediaFormat: isMovie ? "movie" : "series",
           year,
@@ -16157,10 +17142,11 @@ var init_aniListClient = __esm({
           description: cleanDesc,
           overview: cleanDesc,
           genres,
-          seasonsCount: 1,
+          seasonsCount: isMovie ? void 0 : canonical?.seasonsCount || 1,
           episodes: episodes2,
+          releaseDate: formattedDate,
           isFeatured: false,
-          availabilityStatus: "declared"
+          availabilityStatus: isNotYetReleased ? "unreleased" : "declared"
         };
       }
       /**
@@ -16179,9 +17165,14 @@ var init_aniListClient = __esm({
               english
               native
             }
+            synonyms
             format
             status
             episodes
+            nextAiringEpisode {
+              episode
+              airingAt
+            }
             seasonYear
             startDate {
               year
@@ -16197,6 +17188,28 @@ var init_aniListClient = __esm({
             genres
             averageScore
             description
+            relations {
+              edges {
+                relationType
+                node {
+                  id
+                  idMal
+                  format
+                  status
+                  episodes
+                  startDate {
+                    year
+                    month
+                    day
+                  }
+                  title {
+                    romaji
+                    english
+                    native
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -16224,9 +17237,14 @@ var init_aniListClient = __esm({
               english
               native
             }
+            synonyms
             format
             status
             episodes
+            nextAiringEpisode {
+              episode
+              airingAt
+            }
             seasonYear
             startDate {
               year
@@ -16263,12 +17281,19 @@ var init_aniListClient = __esm({
             english
             native
           }
+          synonyms
           format
           status
           episodes
+          nextAiringEpisode {
+            episode
+            airingAt
+          }
           seasonYear
           startDate {
             year
+            month
+            day
           }
           coverImage {
             extraLarge
@@ -16278,6 +17303,28 @@ var init_aniListClient = __esm({
           genres
           averageScore
           description
+          relations {
+            edges {
+              relationType
+              node {
+                id
+                idMal
+                format
+                status
+                episodes
+                startDate {
+                  year
+                  month
+                  day
+                }
+                title {
+                  romaji
+                  english
+                  native
+                }
+              }
+            }
+          }
         }
       }
     `;
@@ -16299,12 +17346,19 @@ var init_aniListClient = __esm({
             english
             native
           }
+          synonyms
           format
           status
           episodes
+          nextAiringEpisode {
+            episode
+            airingAt
+          }
           seasonYear
           startDate {
             year
+            month
+            day
           }
           coverImage {
             extraLarge
@@ -16314,6 +17368,28 @@ var init_aniListClient = __esm({
           genres
           averageScore
           description
+          relations {
+            edges {
+              relationType
+              node {
+                id
+                idMal
+                format
+                status
+                episodes
+                startDate {
+                  year
+                  month
+                  day
+                }
+                title {
+                  romaji
+                  english
+                  native
+                }
+              }
+            }
+          }
         }
       }
     `;
@@ -16361,6 +17437,16 @@ function getCanonicalKeysForItem(item) {
   const isAnime = item.type === "ANIME" /* ANIME */ || item.type === "anime" || item.type === "ANIME" || Boolean(item.aniListId) || Boolean(item.malId) || item.genres?.some((g) => g.toLowerCase() === "anime");
   const cat = isAnime ? "anime" : isMovie ? "movie" : "series";
   const tmdbMediaType = isMovie ? "movie" : "tv";
+  if (!isMovie && !isNonSeriesAnimeEntry(item)) {
+    const canonAnime = resolveCanonicalAnimeEntry(item);
+    if (canonAnime) {
+      keys.add(`canonical:${canonAnime.canonicalSeriesId.toLowerCase()}`);
+      keys.add(`tmdb:tv:${canonAnime.tmdbId.toLowerCase()}`);
+      if (canonAnime.imdbId) {
+        keys.add(`imdb:${canonAnime.imdbId.toLowerCase()}`);
+      }
+    }
+  }
   if (item.tmdbId) {
     keys.add(`tmdb:${tmdbMediaType}:${String(item.tmdbId).trim().toLowerCase()}`);
   }
@@ -16442,6 +17528,15 @@ function deduplicateContentItems(items) {
       }
       if (!matchedItem.overview && item.overview) matchedItem.overview = item.overview;
       if (!matchedItem.description && item.description) matchedItem.description = item.description;
+      if (item.seasonsCount && (!matchedItem.seasonsCount || item.seasonsCount > matchedItem.seasonsCount)) {
+        matchedItem.seasonsCount = item.seasonsCount;
+      }
+      if (item.alternateTitles && item.alternateTitles.length > 0) {
+        matchedItem.alternateTitles = Array.from(/* @__PURE__ */ new Set([...matchedItem.alternateTitles || [], ...item.alternateTitles]));
+      }
+      if (item.knownAliases && item.knownAliases.length > 0) {
+        matchedItem.knownAliases = Array.from(/* @__PURE__ */ new Set([...matchedItem.knownAliases || [], ...item.knownAliases]));
+      }
       if ((!matchedItem.episodes || matchedItem.episodes.length === 0) && item.episodes) matchedItem.episodes = item.episodes;
       for (const key of keys) {
         seenCanonicalKeys.add(key);
@@ -16461,6 +17556,7 @@ var init_catalogDeduplication = __esm({
   "src/core/catalog/catalogDeduplication.ts"() {
     init_CanonicalCatalogMaster();
     init_types();
+    init_animeSeasonNormalizer();
   }
 });
 
@@ -17749,6 +18845,7 @@ var init_CanonicalCatalogMaster = __esm({
     init_PosterRecoveryService();
     init_featuredCatalogItems();
     init_constants();
+    init_animeSeasonNormalizer();
     CanonicalCatalogMaster = class _CanonicalCatalogMaster {
       constructor() {
         // Armazenamento central em memória
@@ -17836,7 +18933,7 @@ var init_CanonicalCatalogMaster = __esm({
         const origLower = (item.originalTitle || "").toLowerCase();
         const genres = (item.genres || []).map((g) => g.toLowerCase());
         const isExplicitAnime = item.type === "ANIME" /* ANIME */ || Boolean(item.aniListId) || Boolean(item.malId) || genres.includes("anime") || genres.includes("japonesa");
-        const isAnimeFranchise = /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|my hero academia|boku no hero|attack on titan|shingeki no kyojin|fullmetal alchemist|hunter x hunter|tokyo ghoul|fairy tail|sword art online|evangelion|cowboy bebop|inuyasha|sailor moon|yu yu hakusho|steins;gate|code geass|chainsaw man|spy x family|solo leveling|black clover|vinland saga|frieren|dungeon meshi|mob psycho|haikyuu|gintama|berserk|slam dunk|akira|chihiro|totoro|mononoke|your name|kimi no na wa|suzume|boruto|dr\.?\s*stone)\b/i.test(titleLower) || /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|boku no hero|attack on titan|shingeki no kyojin|evangelion|chainsaw man|frieren|dr\.?\s*stone)\b/i.test(origLower);
+        const isAnimeFranchise = /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|my hero academia|boku no hero|attack on titan|shingeki no kyojin|fullmetal alchemist|hunter x hunter|tokyo ghoul|fairy tail|sword art online|evangelion|cowboy bebop|inuyasha|sailor moon|yu yu hakusho|steins;gate|code geass|chainsaw man|spy x family|solo leveling|black clover|vinland saga|frieren|dungeon meshi|mob psycho|haikyuu|gintama|berserk|slam dunk|akira|chihiro|totoro|mononoke|your name|kimi no na wa|suzume|boruto|dr\.?\s*stone|dandadan|apothecary diaries|kusuriya no hitorigoto|di[aá]rios de uma apotec[aá]ria)\b/i.test(titleLower) || /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|boku no hero|attack on titan|shingeki no kyojin|evangelion|chainsaw man|frieren|dr\.?\s*stone|dandadan|apothecary diaries|kusuriya no hitorigoto)\b/i.test(origLower) || /薬屋のひとりごと/.test(origLower);
         const isLiveAction = /live[- ]action|a série$|: a série|o filme \(live-action\)/i.test(titleLower);
         if ((isExplicitAnime || isAnimeFranchise) && !isLiveAction) {
           return "ANIME" /* ANIME */;
@@ -18039,6 +19136,17 @@ var init_CanonicalCatalogMaster = __esm({
           const found = this.indexByAniList.get(item.aniListId);
           if (found) return found;
         }
+        if (item.type !== "FILME" /* MOVIE */ && item.mediaFormat !== "movie" && !isNonSeriesAnimeEntry(item)) {
+          const canonAnime = resolveCanonicalAnimeEntry(item);
+          if (canonAnime) {
+            if (canonAnime.imdbId) {
+              const foundImdb = this.indexByImdb.get(canonAnime.imdbId.toLowerCase());
+              if (foundImdb) return foundImdb;
+            }
+            const foundTmdb = this.indexByTmdbSeries.get(canonAnime.tmdbId.toLowerCase());
+            if (foundTmdb) return foundTmdb;
+          }
+        }
         if (item.tmdbId) {
           const cleanTmdb = String(item.tmdbId).trim().toLowerCase();
           const isMovie = item.type === "FILME" /* MOVIE */ || item.type === "movie" || item.type === "FILME" || item.mediaFormat === "movie";
@@ -18193,8 +19301,10 @@ var STOP_WORDS, CanonicalIdentityService, canonicalIdentityService;
 var init_canonicalIdentity = __esm({
   "src/core/identity/canonicalIdentity.ts"() {
     init_seriesSeasonMappingService();
+    init_types();
     init_theatricalFilterService();
     init_CanonicalCatalogMaster();
+    init_animeSeasonNormalizer();
     STOP_WORDS = /* @__PURE__ */ new Set([
       "o",
       "a",
@@ -18231,14 +19341,56 @@ var init_canonicalIdentity = __esm({
     ]);
     CanonicalIdentityService = class {
       isSameWork(expected, candidate) {
-        if (expected.type !== candidate.type) return false;
+        const expIsMovie = expected.type === "FILME" /* MOVIE */ || expected.mediaFormat === "movie";
+        const candIsMovie = candidate.type === "FILME" /* MOVIE */ || candidate.mediaFormat === "movie";
+        if (expIsMovie !== candIsMovie) return false;
+        if (isNonSeriesAnimeEntry(expected) !== isNonSeriesAnimeEntry(candidate)) return false;
         const era1 = seriesSeasonMappingService.identifyFranchiseVersion(expected);
         const era2 = seriesSeasonMappingService.identifyFranchiseVersion(candidate);
         if (era1 && era2 && era1 !== era2) return false;
-        if (expected.year && candidate.year && Math.abs(expected.year - candidate.year) > 1) return false;
-        const titles = [expected.title, expected.originalTitle].filter(Boolean).map((value) => this.normalizeTitle(value));
-        const candidates = [candidate.title, candidate.originalTitle].filter(Boolean).map((value) => this.normalizeTitle(value));
-        return titles.some((title) => title.length >= 3 && candidates.includes(title));
+        if (!expIsMovie && !candIsMovie) {
+          const canonExp = resolveCanonicalAnimeEntry(expected);
+          const canonCand = resolveCanonicalAnimeEntry(candidate);
+          if (canonExp && canonCand) {
+            return canonExp.canonicalSeriesId === canonCand.canonicalSeriesId;
+          }
+        }
+        if (expected.type !== candidate.type) return false;
+        if (expected.imdbId && candidate.imdbId && expected.imdbId.trim().toLowerCase() === candidate.imdbId.trim().toLowerCase()) {
+          return true;
+        }
+        if (expected.tmdbId && candidate.tmdbId && String(expected.tmdbId).trim() === String(candidate.tmdbId).trim()) {
+          return true;
+        }
+        const collectTitles = (obj) => {
+          const raw = [
+            obj.title,
+            obj.originalTitle,
+            ...obj.alternateTitles || [],
+            ...obj.knownAliases || []
+          ].filter((v) => Boolean(v && v.trim()));
+          const normalized = /* @__PURE__ */ new Set();
+          for (const value of raw) {
+            const norm = this.normalizeTitle(value);
+            if (norm.length >= 3) normalized.add(norm);
+            const stripped = this.normalizeTitle(stripSeasonSuffixFromTitle(value));
+            if (stripped.length >= 3) normalized.add(stripped);
+          }
+          return normalized;
+        };
+        const titles = collectTitles(expected);
+        const candidates = collectTitles(candidate);
+        const hasTitleMatch = Array.from(titles).some((title) => candidates.has(title));
+        if (!hasTitleMatch) return false;
+        if (expected.year && candidate.year && Math.abs(expected.year - candidate.year) > 1) {
+          const hasSeasonMarker = Boolean(
+            extractExplicitSeasonFromTitle(expected.title) || extractExplicitSeasonFromTitle(expected.originalTitle) || extractExplicitSeasonFromTitle(candidate.title) || extractExplicitSeasonFromTitle(candidate.originalTitle)
+          );
+          if (expIsMovie || !hasSeasonMarker) {
+            return false;
+          }
+        }
+        return true;
       }
       /**
        * Constrói a identidade canônica a partir de um ContentItem e parâmetros de episódio
@@ -18330,17 +19482,25 @@ var init_canonicalIdentity = __esm({
         if (/sussurros.*cora[cç][aã]o|whisper.*heart|mimi.*sumaseba/i.test(item.title) || /sussurros.*cora[cç][aã]o|whisper.*heart|mimi.*sumaseba/i.test(item.originalTitle || "")) {
           aliases.push("whisper of the heart", "mimi wo sumaseba", "sussurros do coracao");
         }
+        const canonicalAnime = !isNonSeriesAnimeEntry(item) ? resolveCanonicalAnimeEntry(item) : null;
+        if (canonicalAnime?.aliases) {
+          canonicalAnime.aliases.forEach((a) => aliases.push(a.toLowerCase()));
+        }
+        const resolvedImdb = item.imdbId || canonicalAnime?.imdbId;
+        const resolvedTmdb = item.tmdbId ? String(item.tmdbId) : canonicalAnime?.tmdbId;
+        const epCoords = epParams ? resolveCanonicalEpisodeCoordinates({ ...item, tmdbId: resolvedTmdb, imdbId: resolvedImdb }, epParams.season, epParams.episode) : void 0;
+        const absoluteEpisode = epParams?.absoluteEpisode ?? epCoords?.absoluteNumber;
         const canonicalId = item.canonicalId || canonicalCatalogMaster.buildCanonicalId(
           item.type,
-          item.imdbId ? "imdb" : item.aniListId ? "anilist" : item.tmdbId ? "tmdb" : "local",
-          item.imdbId || item.aniListId || item.tmdbId || item.id,
+          resolvedImdb ? "imdb" : item.aniListId ? "anilist" : resolvedTmdb ? "tmdb" : "local",
+          resolvedImdb || item.aniListId || resolvedTmdb || item.id,
           epParams
         );
         return {
           id: item.id,
           canonicalId,
-          tmdbId: item.tmdbId ? String(item.tmdbId) : void 0,
-          imdbId: item.imdbId,
+          tmdbId: resolvedTmdb,
+          imdbId: resolvedImdb,
           aniListId: item.aniListId,
           malId: item.malId,
           title: item.title,
@@ -18349,6 +19509,7 @@ var init_canonicalIdentity = __esm({
           type: item.type,
           season: epParams?.season,
           episode: epParams?.episode,
+          absoluteEpisode,
           genres: item.genres || [],
           isChildFriendly,
           isTheatricalUnreleased,
@@ -18356,10 +19517,11 @@ var init_canonicalIdentity = __esm({
         };
       }
       /**
-       * Normaliza um título removendo pontuações, anos e tags de qualidade
+       * Normaliza um título removendo pontuações, anos e tags de qualidade,
+       * preservando letras Unicode (inclusive kanji/kana/hangul/cirílico).
        */
       normalizeTitle(str) {
-        return (str || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\[[^\]]*\]/g, " ").replace(/\([^\)]*\)/g, " ").replace(/[^\w\s]/g, " ").replace(/\s+/g, " ").trim();
+        return normalizeUnicodeTitle(str);
       }
       /**
        * Extrai palavras-chave significativas para comparação
@@ -18534,8 +19696,9 @@ var init_sourceConfidenceEngine = __esm({
         const absEpMatch = streamTitle.match(/\((?:ep|episode)\.?\s*(\d+)\)/i);
         if (absEpMatch && identity.season && identity.season > 1 && identity.episode) {
           const absEp = parseInt(absEpMatch[1], 10);
-          if (absEp < identity.episode || identity.episode === 1 && absEp === 1) {
-            reasons.push(`Epis\xF3dio absoluto (${absEp}) pertence \xE0 primeira temporada e n\xE3o \xE0 temporada ${identity.season}`);
+          const matchesExpectedAbs = typeof identity.absoluteEpisode === "number" && absEp === identity.absoluteEpisode;
+          if (!matchesExpectedAbs && (absEp < identity.episode || identity.episode === 1 && absEp === 1 || typeof identity.absoluteEpisode === "number" && absEp !== identity.episode)) {
+            reasons.push(`Epis\xF3dio absoluto (${absEp}) diverge da temporada ${identity.season} epis\xF3dio ${identity.episode}`);
             const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
             this.recordDiagnostic(stream, identity, evalResult2);
             return evalResult2;
@@ -18559,6 +19722,7 @@ var init_sourceConfidenceEngine = __esm({
           }
           if (filename) {
             let fileEp = null;
+            let isExplicitSeasonEp = false;
             const opMatch = filename.match(/\b(?:op|one[-_ ]?piece)[-_ ]*0*(\d{1,4})\b/i);
             const seMatch = filename.match(/\b(?:s|t)0*(\d{1,2})[-_ ]*(?:e|ep)0*(\d{1,4})\b/i);
             const epPrefixMatch = filename.match(/\b(?:ep|episode)[-_ ]*0*(\d{1,4})\b/i);
@@ -18566,7 +19730,15 @@ var init_sourceConfidenceEngine = __esm({
             if (opMatch) {
               fileEp = parseInt(opMatch[1], 10);
             } else if (seMatch) {
+              isExplicitSeasonEp = true;
+              const fileSeason = parseInt(seMatch[1], 10);
               fileEp = parseInt(seMatch[2], 10);
+              if (identity.season !== void 0 && fileSeason !== identity.season) {
+                reasons.push(`Nome do arquivo de m\xEDdia (${filename}) aponta para a temporada ${fileSeason}, divergindo da temporada solicitada (${identity.season})`);
+                const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
+                this.recordDiagnostic(stream, identity, evalResult2);
+                return evalResult2;
+              }
             } else if (epPrefixMatch) {
               fileEp = parseInt(epPrefixMatch[1], 10);
             } else if (standaloneMatch) {
@@ -18575,7 +19747,9 @@ var init_sourceConfidenceEngine = __esm({
                 fileEp = num;
               }
             }
-            if (fileEp !== null && fileEp !== identity.episode) {
+            const matchesRelative = fileEp === identity.episode;
+            const matchesAbsolute = !isExplicitSeasonEp && typeof identity.absoluteEpisode === "number" && fileEp === identity.absoluteEpisode;
+            if (fileEp !== null && !matchesRelative && !matchesAbsolute) {
               reasons.push(`Nome do arquivo de m\xEDdia (${filename}) aponta para o epis\xF3dio ${fileEp}, divergindo do epis\xF3dio solicitado (${identity.episode})`);
               const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
               this.recordDiagnostic(stream, identity, evalResult2);
@@ -18584,6 +19758,12 @@ var init_sourceConfidenceEngine = __esm({
           }
         }
         if ((identity.type === "S\xC9RIE" /* SERIES */ || identity.type === "ANIME" /* ANIME */) && identity.season) {
+          if (identity.season > 0 && /maomao\s+no\s+hitorigoto|maomao'?s\s+diaries|bouhi\s+no\s+hihou|late\s+lady'?s\s+treasure|亡妃の秘宝/i.test(combined)) {
+            reasons.push("Especial/ONA ou filme derivado n\xE3o corresponde a epis\xF3dio regular da s\xE9rie");
+            const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
+            this.recordDiagnostic(stream, identity, evalResult2);
+            return evalResult2;
+          }
           const isStandaloneMovieRelease = /\b(?:bluray|bdrip|brrip|dvdrip|remux|the\s+first|the\s+movie|o\s+filme)\b/i.test(streamTitle) && !episodeTag && !absEpMatch && !/\b(?:s\d+|e\d+|ep\d*|temporada|epis[oó]dio)\b/i.test(combined);
           if (isStandaloneMovieRelease) {
             reasons.push("Fonte de filme isolado n\xE3o corresponde \xE0 s\xE9rie/epis\xF3dio solicitado");
@@ -18597,6 +19777,18 @@ var init_sourceConfidenceEngine = __esm({
           const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
           this.recordDiagnostic(stream, identity, evalResult2);
           return evalResult2;
+        }
+        if (identity.season !== void 0 && identity.season > 0 && !episodeTag) {
+          const explicitSeasonMatch = streamTitle.match(/\b(\d{1,2})(?:(?:st|nd|rd|th)\s+season|[ªa°º]\s*temporada)\b|\b(?:season|temporada|sais(?:on)?)\s*0*(\d{1,2})\b/i);
+          if (explicitSeasonMatch) {
+            const declaredSeason = Number(explicitSeasonMatch[1] || explicitSeasonMatch[2]);
+            if (declaredSeason > 0 && declaredSeason <= 50 && declaredSeason !== identity.season) {
+              reasons.push(`Fonte pertence \xE0 Temporada ${declaredSeason}, divergindo da Temporada ${identity.season} solicitada`);
+              const evalResult2 = { stream, confidence: "REJECTED", isMatch: false, reasons, canonicalTitle: identity.title };
+              this.recordDiagnostic(stream, identity, evalResult2);
+              return evalResult2;
+            }
+          }
         }
         if (identity.type === "FILME" /* MOVIE */ && identity.year) {
           const releaseYear = streamTitle.match(/\b(19\d{2}|20\d{2})\b/);
@@ -18788,10 +19980,11 @@ var init_sourceConfidenceEngine = __esm({
             const releaseYearMatch = streamTitle.match(/\b(19\d{2}|20\d{2})\b/);
             if (releaseYearMatch) {
               const foundYear = Number(releaseYearMatch[1]);
+              const currentYear = (/* @__PURE__ */ new Date()).getFullYear();
               const isSeason1 = !identity.season || identity.season === 1;
-              const isYearMismatch = isSeason1 ? Math.abs(foundYear - identity.year) > 1 : Math.abs(foundYear - identity.year) > 1 && !episodeTag;
+              const isYearMismatch = isSeason1 ? Math.abs(foundYear - identity.year) > 1 : !episodeTag && (foundYear < identity.year - 1 || foundYear > currentYear + 1);
               if (isYearMismatch) {
-                reasons.push(`Ano da fonte (${foundYear}) diverge da s\xE9rie (${identity.year})${isSeason1 ? " na Temporada 1" : " sem identificador de epis\xF3dio"}`);
+                reasons.push(`Ano da fonte (${foundYear}) diverge da s\xE9rie (${identity.year})${isSeason1 ? " na Temporada 1" : " em temporada subsequente"}`);
                 const evalResult2 = {
                   stream,
                   confidence: "REJECTED",

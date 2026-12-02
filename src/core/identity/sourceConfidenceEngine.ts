@@ -237,15 +237,16 @@ export class SourceConfidenceEngine {
     const absEpMatch = streamTitle.match(/\((?:ep|episode)\.?\s*(\d+)\)/i);
     if (absEpMatch && identity.season && identity.season > 1 && identity.episode) {
       const absEp = parseInt(absEpMatch[1], 10);
-      if (absEp < identity.episode || (identity.episode === 1 && absEp === 1)) {
-        reasons.push(`Episódio absoluto (${absEp}) pertence à primeira temporada e não à temporada ${identity.season}`);
+      const matchesExpectedAbs = typeof identity.absoluteEpisode === 'number' && absEp === identity.absoluteEpisode;
+      if (!matchesExpectedAbs && (absEp < identity.episode || (identity.episode === 1 && absEp === 1) || (typeof identity.absoluteEpisode === 'number' && absEp !== identity.episode))) {
+        reasons.push(`Episódio absoluto (${absEp}) diverge da temporada ${identity.season} episódio ${identity.episode}`);
         const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
         this.recordDiagnostic(stream, identity, evalResult);
         return evalResult;
       }
     }
 
-        // Detecção de divergência explícita de episódio no nome do arquivo / URL
+    // Detecção de divergência explícita de episódio no nome do arquivo / URL
     if (identity.episode !== undefined && streamUrl) {
       let filename = '';
       try {
@@ -265,6 +266,7 @@ export class SourceConfidenceEngine {
 
       if (filename) {
         let fileEp: number | null = null;
+        let isExplicitSeasonEp = false;
         const opMatch = filename.match(/\b(?:op|one[-_ ]?piece)[-_ ]*0*(\d{1,4})\b/i);
         const seMatch = filename.match(/\b(?:s|t)0*(\d{1,2})[-_ ]*(?:e|ep)0*(\d{1,4})\b/i);
         const epPrefixMatch = filename.match(/\b(?:ep|episode)[-_ ]*0*(\d{1,4})\b/i);
@@ -273,7 +275,15 @@ export class SourceConfidenceEngine {
         if (opMatch) {
           fileEp = parseInt(opMatch[1], 10);
         } else if (seMatch) {
+          isExplicitSeasonEp = true;
+          const fileSeason = parseInt(seMatch[1], 10);
           fileEp = parseInt(seMatch[2], 10);
+          if (identity.season !== undefined && fileSeason !== identity.season) {
+            reasons.push(`Nome do arquivo de mídia (${filename}) aponta para a temporada ${fileSeason}, divergindo da temporada solicitada (${identity.season})`);
+            const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
+            this.recordDiagnostic(stream, identity, evalResult);
+            return evalResult;
+          }
         } else if (epPrefixMatch) {
           fileEp = parseInt(epPrefixMatch[1], 10);
         } else if (standaloneMatch) {
@@ -283,7 +293,9 @@ export class SourceConfidenceEngine {
           }
         }
 
-        if (fileEp !== null && fileEp !== identity.episode) {
+        const matchesRelative = fileEp === identity.episode;
+        const matchesAbsolute = !isExplicitSeasonEp && typeof identity.absoluteEpisode === 'number' && fileEp === identity.absoluteEpisode;
+        if (fileEp !== null && !matchesRelative && !matchesAbsolute) {
           reasons.push(`Nome do arquivo de mídia (${filename}) aponta para o episódio ${fileEp}, divergindo do episódio solicitado (${identity.episode})`);
           const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
           this.recordDiagnostic(stream, identity, evalResult);
@@ -292,8 +304,15 @@ export class SourceConfidenceEngine {
       }
     }
 
-    // Se o conteúdo solicitado é uma série/anime episódica, rejeita fontes que são comprovadamente filmes isolados
+    // Se o conteúdo solicitado é uma série/anime episódica, rejeita fontes que são comprovadamente filmes isolados ou derivados ONA/especiais
     if ((identity.type === ContentType.SERIES || identity.type === ContentType.ANIME) && identity.season) {
+      if (identity.season > 0 && /maomao\s+no\s+hitorigoto|maomao'?s\s+diaries|bouhi\s+no\s+hihou|late\s+lady'?s\s+treasure|亡妃の秘宝/i.test(combined)) {
+        reasons.push('Especial/ONA ou filme derivado não corresponde a episódio regular da série');
+        const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
+        this.recordDiagnostic(stream, identity, evalResult);
+        return evalResult;
+      }
+
       const isStandaloneMovieRelease = /\b(?:bluray|bdrip|brrip|dvdrip|remux|the\s+first|the\s+movie|o\s+filme)\b/i.test(streamTitle) &&
         !episodeTag && !absEpMatch && !/\b(?:s\d+|e\d+|ep\d*|temporada|epis[oó]dio)\b/i.test(combined);
       if (isStandaloneMovieRelease) {
@@ -309,6 +328,20 @@ export class SourceConfidenceEngine {
       const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
       this.recordDiagnostic(stream, identity, evalResult);
       return evalResult;
+    }
+
+    // Proteção bidirecional de temporada explícita para qualquer temporada (ex: 1st Season rejeitada em T2/T3; 2nd Season rejeitada em T3)
+    if (identity.season !== undefined && identity.season > 0 && !episodeTag) {
+      const explicitSeasonMatch = streamTitle.match(/\b(\d{1,2})(?:(?:st|nd|rd|th)\s+season|[ªa°º]\s*temporada)\b|\b(?:season|temporada|sais(?:on)?)\s*0*(\d{1,2})\b/i);
+      if (explicitSeasonMatch) {
+        const declaredSeason = Number(explicitSeasonMatch[1] || explicitSeasonMatch[2]);
+        if (declaredSeason > 0 && declaredSeason <= 50 && declaredSeason !== identity.season) {
+          reasons.push(`Fonte pertence à Temporada ${declaredSeason}, divergindo da Temporada ${identity.season} solicitada`);
+          const evalResult: StreamConfidenceEvaluation = { stream, confidence: 'REJECTED', isMatch: false, reasons, canonicalTitle: identity.title };
+          this.recordDiagnostic(stream, identity, evalResult);
+          return evalResult;
+        }
+      }
     }
 
     if (identity.type === ContentType.MOVIE && identity.year) {
@@ -545,18 +578,19 @@ export class SourceConfidenceEngine {
         return evalResult;
       }
 
-      // 6.2. Validação de ano para séries e animes (estrita na Temporada 1)
+      // 6.2. Validação de ano para séries e animes (estrita na Temporada 1; em temporadas posteriores aceita anos de exibição subsequentes)
       if (identity.year) {
         const releaseYearMatch = streamTitle.match(/\b(19\d{2}|20\d{2})\b/);
         if (releaseYearMatch) {
           const foundYear = Number(releaseYearMatch[1]);
+          const currentYear = new Date().getFullYear();
           const isSeason1 = !identity.season || identity.season === 1;
           const isYearMismatch = isSeason1
             ? Math.abs(foundYear - identity.year) > 1
-            : (Math.abs(foundYear - identity.year) > 1 && !episodeTag);
+            : (!episodeTag && (foundYear < identity.year - 1 || foundYear > currentYear + 1));
 
           if (isYearMismatch) {
-            reasons.push(`Ano da fonte (${foundYear}) diverge da série (${identity.year})${isSeason1 ? ' na Temporada 1' : ' sem identificador de episódio'}`);
+            reasons.push(`Ano da fonte (${foundYear}) diverge da série (${identity.year})${isSeason1 ? ' na Temporada 1' : ' em temporada subsequente'}`);
             const evalResult: StreamConfidenceEvaluation = {
               stream,
               confidence: 'REJECTED',

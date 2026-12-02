@@ -31,6 +31,7 @@ export interface ContentItem {
   imdbId?: string; // ID do IMDB (ex: tt1234567)
   aniListId?: number; // ID oficial do AniList
   malId?: number; // ID oficial do MyAnimeList
+  kitsuId?: number; // ID oficial do Kitsu
   canonicalId?: string; // Identificador canônico unificado (ex: movie:imdb:tt0109830 ou anime:anilist:20)
   imdbRank?: number; // Posição oficial no ranking IMDb (ex: #14)
   displayRank?: number; // Posição filtrada entre títulos disponíveis no ZapiTV (ex: #1)
@@ -70,6 +71,7 @@ export interface ContentItem {
     id: string;
     number: number;
     season?: number;
+    absoluteNumber?: number;
     title: string;
     description: string;
     image: string;
@@ -78,6 +80,7 @@ export interface ContentItem {
     quality?: '4K' | '1080p' | '720p' | '480p' | 'HD' | 'SD';
     airDate?: string;
     releaseDate?: string;
+    availabilityStatus?: 'aired' | 'upcoming' | 'unavailable';
   }[];
 }
 

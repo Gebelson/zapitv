@@ -13,6 +13,13 @@
 import { ContentItem, ContentType } from '../../../types';
 import { tmdbService } from '../tmdb/tmdbClient';
 import { LruCache } from '../cache/LruCache';
+import {
+  extractExplicitSeasonFromTitle,
+  isNonSeriesAnimeEntry,
+  matchSplitAnimeSeasonEntry,
+  resolveCanonicalAnimeEntry,
+  stripSeasonSuffixFromTitle
+} from './animeSeasonNormalizer';
 
 export interface AnimeSeasonMapEntry {
   canonicalSeriesId: string;
@@ -23,10 +30,17 @@ export interface AnimeSeasonMapEntry {
   seasonsCount?: number;
   aniListId?: number;
   malId?: number;
+  kitsuId?: number;
 }
 
 // Mapeamento canônico verificado de franquias oficiais de anime
 const VERIFIED_ANIME_MAPS: Record<number, AnimeSeasonMapEntry> = {
+  // Diários de uma Apotecária (The Apothecary Diaries / Kusuriya no Hitorigoto)
+  161645: { canonicalSeriesId: 'anime-the-apothecary-diaries', tmdbId: '220542', imdbId: 'tt26743760', defaultSeason: 1, canonicalTitle: 'Diários de uma Apotecária', seasonsCount: 3, aniListId: 161645, malId: 54492, kitsuId: 47083 },
+  176301: { canonicalSeriesId: 'anime-the-apothecary-diaries', tmdbId: '220542', imdbId: 'tt26743760', defaultSeason: 2, canonicalTitle: 'Diários de uma Apotecária', seasonsCount: 3, aniListId: 176301, malId: 58514, kitsuId: 48649 },
+  195516: { canonicalSeriesId: 'anime-the-apothecary-diaries', tmdbId: '220542', imdbId: 'tt26743760', defaultSeason: 3, canonicalTitle: 'Diários de uma Apotecária', seasonsCount: 3, aniListId: 195516, malId: 61987, kitsuId: 50021 },
+  200927: { canonicalSeriesId: 'anime-the-apothecary-diaries', tmdbId: '220542', imdbId: 'tt26743760', defaultSeason: 3, canonicalTitle: 'Diários de uma Apotecária', seasonsCount: 3, aniListId: 200927, malId: 62841, kitsuId: 50896 },
+
   // Dr. Stone
   105333: { canonicalSeriesId: 'anime-dr-stone', tmdbId: '86031', imdbId: 'tt9679542', defaultSeason: 1, canonicalTitle: 'Dr. Stone', seasonsCount: 3, aniListId: 105333, malId: 38691 },
   113936: { canonicalSeriesId: 'anime-dr-stone', tmdbId: '86031', imdbId: 'tt9679542', defaultSeason: 2, canonicalTitle: 'Dr. Stone: Stone Wars', seasonsCount: 3, aniListId: 113936, malId: 40852 },
@@ -36,17 +50,20 @@ const VERIFIED_ANIME_MAPS: Record<number, AnimeSeasonMapEntry> = {
   172019: { canonicalSeriesId: 'anime-dr-stone', tmdbId: '86031', imdbId: 'tt9679542', defaultSeason: 4, canonicalTitle: 'Dr. Stone: Science Future', seasonsCount: 4, aniListId: 172019, malId: 57592 },
 
   // Solo Leveling
-  151807: { canonicalSeriesId: 'anime-solo-leveling', tmdbId: '127532', imdbId: 'tt21209876', defaultSeason: 1, canonicalTitle: 'Solo Leveling', seasonsCount: 1, aniListId: 151807 },
+  151807: { canonicalSeriesId: 'anime-solo-leveling', tmdbId: '127532', imdbId: 'tt21209876', defaultSeason: 1, canonicalTitle: 'Solo Leveling', seasonsCount: 2, aniListId: 151807 },
+  176496: { canonicalSeriesId: 'anime-solo-leveling', tmdbId: '127532', imdbId: 'tt21209876', defaultSeason: 2, canonicalTitle: 'Solo Leveling', seasonsCount: 2, aniListId: 176496 },
 
   // Dandadan
-  171018: { canonicalSeriesId: 'anime-dandadan', tmdbId: '240411', imdbId: 'tt30217424', defaultSeason: 1, canonicalTitle: 'Dandadan', seasonsCount: 1, aniListId: 171018 },
+  171018: { canonicalSeriesId: 'anime-dandadan', tmdbId: '240411', imdbId: 'tt30217403', defaultSeason: 1, canonicalTitle: 'Dandadan', seasonsCount: 2, aniListId: 171018 },
+  185660: { canonicalSeriesId: 'anime-dandadan', tmdbId: '240411', imdbId: 'tt30217403', defaultSeason: 2, canonicalTitle: 'Dandadan', seasonsCount: 2, aniListId: 185660 },
 
   // Bleach
   269:    { canonicalSeriesId: 'anime-bleach-classic', tmdbId: '30984', imdbId: 'tt0434665', defaultSeason: 1, canonicalTitle: 'Bleach', seasonsCount: 2, aniListId: 269 },
   116674: { canonicalSeriesId: 'anime-bleach-tybw', tmdbId: '30984', imdbId: 'tt0434665', defaultSeason: 2, canonicalTitle: 'Bleach: Thousand-Year Blood War', seasonsCount: 2, aniListId: 116674 },
 
   // Frieren
-  154587: { canonicalSeriesId: 'anime-frieren', tmdbId: '209867', imdbId: 'tt22212356', defaultSeason: 1, canonicalTitle: "Frieren: Beyond Journey's End", seasonsCount: 1, aniListId: 154587 },
+  154587: { canonicalSeriesId: 'anime-frieren', tmdbId: '209867', imdbId: 'tt22248376', defaultSeason: 1, canonicalTitle: "Frieren: Beyond Journey's End", seasonsCount: 2, aniListId: 154587 },
+  182255: { canonicalSeriesId: 'anime-frieren', tmdbId: '209867', imdbId: 'tt22248376', defaultSeason: 2, canonicalTitle: "Frieren: Beyond Journey's End", seasonsCount: 2, aniListId: 182255 },
 
   // Chainsaw Man
   127230: { canonicalSeriesId: 'anime-chainsaw-man', tmdbId: '114410', imdbId: 'tt13616990', defaultSeason: 1, canonicalTitle: 'Chainsaw Man', seasonsCount: 1, aniListId: 127230 },
@@ -102,6 +119,32 @@ export class AnimeSeasonMappingService {
    */
   public resolveAnimeTmdbIdentity(item: Partial<ContentItem>): AnimeSeasonMapEntry | null {
     if (!item) return null;
+
+    // Preserva exceção explícita do especial Dr. Stone: Ryuusui (Season 0)
+    if (item.aniListId === 142876 || item.id === 'anilist-142876') {
+      return VERIFIED_ANIME_MAPS[142876];
+    }
+
+    // Rejeita filmes, OVAs, ONAs e especiais para nunca misturá-los às temporadas da série TV
+    if (isNonSeriesAnimeEntry(item)) {
+      return null;
+    }
+
+    // 0. Resolução canônica unificada (suporta TMDB, IMDb, AniList, MAL, Kitsu e títulos em PT-BR/EN/JA)
+    const canonicalEntry = resolveCanonicalAnimeEntry(item);
+    if (canonicalEntry) {
+      return {
+        canonicalSeriesId: canonicalEntry.canonicalSeriesId,
+        tmdbId: canonicalEntry.tmdbId,
+        imdbId: canonicalEntry.imdbId,
+        defaultSeason: canonicalEntry.defaultSeason,
+        canonicalTitle: canonicalEntry.canonicalTitle,
+        seasonsCount: canonicalEntry.seasonsCount,
+        aniListId: canonicalEntry.aniListId,
+        malId: canonicalEntry.malId,
+        kitsuId: canonicalEntry.kitsuId
+      };
+    }
 
     // 1. Resolução direta por AniList ID numérico
     if (item.id === 'anime-one-piece') {
@@ -206,6 +249,8 @@ export class AnimeSeasonMappingService {
    * Aplica validação estrita de tipo, idioma e similaridade para impedir associações incorretas.
    */
   public async discoverAnimeTmdbIdentity(item: ContentItem): Promise<AnimeSeasonMapEntry | null> {
+    if (isNonSeriesAnimeEntry(item)) return null;
+
     const existing = this.resolveAnimeTmdbIdentity(item);
     if (existing) return existing;
 
@@ -214,39 +259,76 @@ export class AnimeSeasonMappingService {
       return this.memoryCache.get(cacheKey)!;
     }
 
-    const title = item.title || item.originalTitle;
-    if (!title || title.trim().length < 2) return null;
+    const rawTitle = item.title || item.originalTitle;
+    if (!rawTitle || rawTitle.trim().length < 2) return null;
 
     try {
-      const cleanTitle = title.replace(/\s*\([^)]*\)/g, '').trim();
-      const candidates = await tmdbService.searchMulti(cleanTitle);
+      const explicitSeason =
+        extractExplicitSeasonFromTitle(item.title) ??
+        extractExplicitSeasonFromTitle(item.originalTitle);
+      const strippedPrimary = stripSeasonSuffixFromTitle(rawTitle);
+      const cleanTitle = (strippedPrimary.length >= 2 ? strippedPrimary : rawTitle).replace(/\s*\([^)]*\)/g, '').trim();
 
-      const isAnime = (cand: any) => {
-        const hasAnimeGenre = cand.genres?.some((g: string) => /anime|animação|animation/i.test(g));
-        return cand.type === ContentType.SERIES || cand.mediaFormat === 'series' || hasAnimeGenre;
-      };
-
-      const match = candidates.find(cand => {
-        if (!isAnime(cand)) return false;
-        if (item.year && cand.year && Math.abs(cand.year - item.year) > 2) return false;
-        return true;
-      });
-
-      if (match && match.tmdbId) {
-        const entry: AnimeSeasonMapEntry = {
-          canonicalSeriesId: `anime:tmdb:${match.tmdbId}`,
-          tmdbId: String(match.tmdbId),
-          imdbId: match.imdbId,
-          defaultSeason: 1,
-          canonicalTitle: match.title,
-          seasonsCount: match.seasonsCount || 1,
-          aniListId: item.aniListId
-        };
-
-        if (cacheKey) {
-          this.memoryCache.set(cacheKey, entry);
+      const queries = [cleanTitle];
+      if (item.originalTitle) {
+        const strippedOrig = stripSeasonSuffixFromTitle(item.originalTitle);
+        if (strippedOrig.length >= 2 && strippedOrig.toLowerCase() !== cleanTitle.toLowerCase()) {
+          queries.push(strippedOrig);
         }
-        return entry;
+      }
+
+      for (const query of queries) {
+        const candidates = await tmdbService.searchMulti(query);
+        for (const cand of candidates) {
+          if (!cand.tmdbId || isNonSeriesAnimeEntry(cand)) continue;
+          const isSeriesCand = cand.type === ContentType.SERIES || cand.type === ContentType.ANIME || cand.mediaFormat === 'series';
+          if (!isSeriesCand) continue;
+
+          const strictMatch = matchSplitAnimeSeasonEntry(
+            {
+              tmdbId: String(cand.tmdbId),
+              imdbId: cand.imdbId,
+              title: cand.title,
+              originalTitle: cand.originalTitle,
+              alternateTitles: cand.alternateTitles,
+              year: cand.year,
+              type: cand.type,
+              mediaFormat: cand.mediaFormat
+            },
+            {
+              aniListId: item.aniListId,
+              malId: item.malId,
+              kitsuId: item.kitsuId,
+              tmdbId: item.tmdbId ? String(item.tmdbId) : undefined,
+              imdbId: item.imdbId,
+              title: item.title,
+              originalTitle: item.originalTitle,
+              synonyms: item.alternateTitles || item.knownAliases,
+              mediaFormat: item.mediaFormat,
+              year: item.year
+            }
+          );
+
+          if (strictMatch.isMatch) {
+            const seasonNumber = explicitSeason || strictMatch.seasonNumber || 1;
+            const entry: AnimeSeasonMapEntry = {
+              canonicalSeriesId: `anime:tmdb:${cand.tmdbId}`,
+              tmdbId: String(cand.tmdbId),
+              imdbId: cand.imdbId,
+              defaultSeason: seasonNumber,
+              canonicalTitle: cand.title,
+              seasonsCount: Math.max(cand.seasonsCount || 1, seasonNumber),
+              aniListId: item.aniListId,
+              malId: item.malId,
+              kitsuId: item.kitsuId
+            };
+
+            if (cacheKey) {
+              this.memoryCache.set(cacheKey, entry);
+            }
+            return entry;
+          }
+        }
       }
     } catch (err) {
       console.warn('[AnimeSeasonMappingService] Falha na descoberta dinâmica TMDB:', err);

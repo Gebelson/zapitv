@@ -7,6 +7,11 @@
 
 import { ContentItem, ContentType } from '../../../types';
 import { LruCache } from '../cache/LruCache';
+import {
+  isNonSeriesAnimeEntry,
+  resolveCanonicalAnimeEntry,
+  resolveCanonicalEpisodeCoordinates
+} from '../anime/animeSeasonNormalizer';
 
 export interface AniListMediaTitle {
   romaji?: string | null;
@@ -14,13 +19,38 @@ export interface AniListMediaTitle {
   native?: string | null;
 }
 
+export interface AniListRelationEdge {
+  relationType: string;
+  node: {
+    id: number;
+    idMal?: number | null;
+    format?: string | null;
+    status?: string | null;
+    episodes?: number | null;
+    startDate?: {
+      year?: number | null;
+      month?: number | null;
+      day?: number | null;
+    } | null;
+    title?: AniListMediaTitle | null;
+  };
+}
+
 export interface AniListMedia {
   id: number;
   idMal?: number | null;
   title: AniListMediaTitle;
+  synonyms?: string[] | null;
   format?: 'TV' | 'TV_SHORT' | 'MOVIE' | 'SPECIAL' | 'OVA' | 'ONA' | 'MUSIC' | null;
   status?: 'FINISHED' | 'RELEASING' | 'NOT_YET_RELEASED' | 'CANCELLED' | 'HIATUS' | null;
   episodes?: number | null;
+  nextAiringEpisode?: {
+    episode?: number | null;
+    airingAt?: number | null;
+  } | null;
+  relations?: {
+    edges?: AniListRelationEdge[] | null;
+  } | null;
   seasonYear?: number | null;
   startDate?: {
     year?: number | null;
@@ -118,6 +148,13 @@ export class AniListClient {
     const backdrop = media.bannerImage || poster;
     const rating = media.averageScore ? Number((media.averageScore / 10).toFixed(1)) : 8.0;
 
+    // Preserva todos os títulos oficiais e sinônimos para correspondência canônica entre provedores
+    const baseAliases = Array.from(new Set(
+      [media.title.english, media.title.romaji, media.title.native, ...(media.synonyms || [])]
+        .filter((v): v is string => Boolean(v && v.trim()))
+        .map(v => v.trim())
+    ));
+
     // Normalização de gêneros garantindo 'Anime'
     const genres = Array.from(new Set(['Anime', ...(media.genres || [])]));
 
@@ -126,18 +163,63 @@ export class AniListClient {
       .replace(/<[^>]+>/g, '')
       .trim();
 
-    const episodeCount = media.episodes || (isMovie ? 1 : 12);
+    const isNonSeries = isNonSeriesAnimeEntry({
+      format: media.format,
+      aniListId: media.id,
+      title: mainTitle,
+      originalTitle: origTitle
+    });
+
+    const canonical = !isNonSeries
+      ? resolveCanonicalAnimeEntry({
+          aniListId: media.id,
+          malId: media.idMal || undefined,
+          title: mainTitle,
+          originalTitle: origTitle,
+          alternateTitles: baseAliases,
+          format: media.format
+        })
+      : null;
+
+    const mergedAliases = Array.from(new Set([
+      ...baseAliases,
+      ...(canonical?.aliases || [])
+    ]));
+
     const releaseYear = media.seasonYear || media.startDate?.year || new Date().getFullYear();
     const formattedDate = media.startDate?.year
       ? `${media.startDate.year}-${String(media.startDate.month || 1).padStart(2, '0')}-${String(media.startDate.day || 1).padStart(2, '0')}`
       : `${releaseYear}-01-01`;
 
-    const episodes = isMovie ? undefined : Array.from({ length: Math.min(episodeCount, 1500) }, (_, idx) => {
+    const isNotYetReleased = media.status === 'NOT_YET_RELEASED';
+    const defaultSeason = canonical?.defaultSeason || 1;
+
+    // Nunca cadastra episódios futuros como publicados:
+    // - NOT_YET_RELEASED -> 0 episódios publicados
+    // - RELEASING com nextAiringEpisode -> somente até (nextAiringEpisode.episode - 1)
+    let publishedEpisodeCount = 0;
+    if (!isMovie && !isNotYetReleased) {
+      if (media.status === 'RELEASING' && media.nextAiringEpisode?.episode && media.nextAiringEpisode.episode > 0) {
+        publishedEpisodeCount = Math.max(0, media.nextAiringEpisode.episode - 1);
+      } else {
+        publishedEpisodeCount = media.episodes || 12;
+      }
+    }
+
+    const episodes = isMovie ? undefined : Array.from({ length: Math.min(publishedEpisodeCount, 1500) }, (_, idx) => {
       const epNum = idx + 1;
+      const coords = canonical
+        ? resolveCanonicalEpisodeCoordinates(
+            { tmdbId: canonical.tmdbId, imdbId: canonical.imdbId, aniListId: media.id },
+            defaultSeason,
+            epNum
+          )
+        : undefined;
       return {
-        id: `ep-${media.id}-${epNum}`,
+        id: `ep-${media.id}-${defaultSeason}-${epNum}`,
         number: epNum,
-        season: 1,
+        season: defaultSeason,
+        absoluteNumber: coords?.absoluteNumber,
         title: `Episódio ${epNum}`,
         description: `Episódio ${epNum} de ${mainTitle}`,
         image: poster,
@@ -148,11 +230,16 @@ export class AniListClient {
 
     return {
       id: `anilist-${media.id}`,
-      canonicalId: `anime:anilist:${media.id}`,
+      canonicalId: canonical?.imdbId ? `anime:imdb:${canonical.imdbId}` : `anime:anilist:${media.id}`,
+      tmdbId: canonical?.tmdbId,
+      imdbId: canonical?.imdbId,
+      kitsuId: canonical?.kitsuId,
       aniListId: media.id,
       malId: media.idMal || undefined,
       title: mainTitle,
       originalTitle: origTitle,
+      alternateTitles: mergedAliases,
+      knownAliases: mergedAliases,
       type: ContentType.ANIME,
       mediaFormat: isMovie ? 'movie' : 'series',
       year,
@@ -162,10 +249,11 @@ export class AniListClient {
       description: cleanDesc,
       overview: cleanDesc,
       genres,
-      seasonsCount: 1,
+      seasonsCount: isMovie ? undefined : (canonical?.seasonsCount || 1),
       episodes,
+      releaseDate: formattedDate,
       isFeatured: false,
-      availabilityStatus: 'declared'
+      availabilityStatus: isNotYetReleased ? 'unreleased' : 'declared'
     };
   }
 
@@ -186,9 +274,14 @@ export class AniListClient {
               english
               native
             }
+            synonyms
             format
             status
             episodes
+            nextAiringEpisode {
+              episode
+              airingAt
+            }
             seasonYear
             startDate {
               year
@@ -204,6 +297,28 @@ export class AniListClient {
             genres
             averageScore
             description
+            relations {
+              edges {
+                relationType
+                node {
+                  id
+                  idMal
+                  format
+                  status
+                  episodes
+                  startDate {
+                    year
+                    month
+                    day
+                  }
+                  title {
+                    romaji
+                    english
+                    native
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -234,9 +349,14 @@ export class AniListClient {
               english
               native
             }
+            synonyms
             format
             status
             episodes
+            nextAiringEpisode {
+              episode
+              airingAt
+            }
             seasonYear
             startDate {
               year
@@ -275,12 +395,19 @@ export class AniListClient {
             english
             native
           }
+          synonyms
           format
           status
           episodes
+          nextAiringEpisode {
+            episode
+            airingAt
+          }
           seasonYear
           startDate {
             year
+            month
+            day
           }
           coverImage {
             extraLarge
@@ -290,6 +417,28 @@ export class AniListClient {
           genres
           averageScore
           description
+          relations {
+            edges {
+              relationType
+              node {
+                id
+                idMal
+                format
+                status
+                episodes
+                startDate {
+                  year
+                  month
+                  day
+                }
+                title {
+                  romaji
+                  english
+                  native
+                }
+              }
+            }
+          }
         }
       }
     `;
@@ -313,12 +462,19 @@ export class AniListClient {
             english
             native
           }
+          synonyms
           format
           status
           episodes
+          nextAiringEpisode {
+            episode
+            airingAt
+          }
           seasonYear
           startDate {
             year
+            month
+            day
           }
           coverImage {
             extraLarge
@@ -328,6 +484,28 @@ export class AniListClient {
           genres
           averageScore
           description
+          relations {
+            edges {
+              relationType
+              node {
+                id
+                idMal
+                format
+                status
+                episodes
+                startDate {
+                  year
+                  month
+                  day
+                }
+                title {
+                  romaji
+                  english
+                  native
+                }
+              }
+            }
+          }
         }
       }
     `;

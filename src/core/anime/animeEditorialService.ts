@@ -47,7 +47,7 @@ const EDITORIAL_SEEDS: Record<string, { title: string; titles: CuratedTitle[] }>
       { canonicalName: 'Wind Breaker', aliases: ['wind breaker'], aniListId: 163270 },
       { canonicalName: 'Shangri-La Frontier', aliases: ['shangri-la frontier: kusoge hunter'], aniListId: 151970 },
       { canonicalName: 'Oshi no Ko', aliases: ['oshi no ko season 2', '【oshi no ko】'], aniListId: 166531 },
-      { canonicalName: 'The Apothecary Diaries', aliases: ['kusuriya no hitorigoto', 'diários de uma apotecária'], aniListId: 161645 },
+      { canonicalName: 'The Apothecary Diaries', aliases: ['kusuriya no hitorigoto', 'diários de uma apotecária'], aniListId: 161645, tmdbId: '220542' },
       { canonicalName: 'Clevatess', aliases: ['clevatess: majuu no ou to itsuwari no yuusha denshou'] }
     ]
   },

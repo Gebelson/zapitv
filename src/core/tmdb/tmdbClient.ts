@@ -1,5 +1,18 @@
 import { ContentItem, ContentType, ActorPerson } from '../../../types';
 import { seriesSeasonMappingService, DOCTOR_WHO_CANONICAL } from '../series/seriesSeasonMappingService';
+import {
+  NormalizedEpisodeMetadata,
+  NormalizedShowSeasonsResult,
+  findVerifiedAnimeFranchise,
+  isGenericEpisodeTitle,
+  isKnownFlattenedTmdbShow,
+  normalizeCinemetaVideosToSeasons,
+  normalizeTmdbEpisodeGroupResponse,
+  resolveCanonicalAnimeEntry,
+  selectCanonicalSeasonEpisodeGroup,
+  shouldUseTmdbEpisodeGroupSplitting,
+  sliceFlatEpisodesByCanonicalSeasons
+} from '../anime/animeSeasonNormalizer';
 
 export const TMDB_API_KEY = '468925ac3759d7adeb05b540cfd71cb8';
 export const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
@@ -235,6 +248,15 @@ export function sameCatalogWork(a: ContentItem, b: ContentItem): boolean {
   const isBMovie = b.type === ContentType.MOVIE || b.mediaFormat === 'movie';
   if (isAMovie !== isBMovie) return false;
 
+  // Correspondência canônica verificada para franquias de anime divididas por temporada
+  if (!isAMovie) {
+    const franA = findVerifiedAnimeFranchise(a);
+    const franB = findVerifiedAnimeFranchise(b);
+    if (franA && franB) {
+      return franA.franchise.canonicalSeriesId === franB.franchise.canonicalSeriesId;
+    }
+  }
+
   const isAAnime = a.type === ContentType.ANIME || Boolean(a.genres?.some(g => /anime|animação|animation/i.test(g)));
   const isBAnime = b.type === ContentType.ANIME || Boolean(b.genres?.some(g => /anime|animação|animation/i.test(g)));
   if (isAAnime !== isBAnime) return false;
@@ -251,10 +273,167 @@ export function sameCatalogWork(a: ContentItem, b: ContentItem): boolean {
 }
 
 class TMDBClientService {
+  private static readonly COMPLETED_SEASON_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  private static readonly ONGOING_SEASON_CACHE_TTL_MS = 30 * 60 * 1000;
+
   private imdbCache = new Map<string, string>();
-  private seasonEpisodesCache = new Map<string, { eps: any[]; timestamp: number }>();
+  private seasonEpisodesCache = new Map<string, { eps: any[]; timestamp: number; ttlMs?: number }>();
   private inFlightSeasonEpisodes = new Map<string, Promise<any[]>>();
+  private normalizedSeasonsCache = new Map<string, NormalizedShowSeasonsResult>();
+  private inFlightNormalizedSeasons = new Map<string, Promise<NormalizedShowSeasonsResult | null>>();
+  private nonFlattenedShows = new Set<string>();
   private alternativeTitlesCache = new Map<string, string[]>();
+
+  public invalidateSeasonCache(tvId?: string | number): void {
+    if (!tvId) {
+      this.normalizedSeasonsCache.clear();
+      this.seasonEpisodesCache.clear();
+      this.nonFlattenedShows.clear();
+      return;
+    }
+    const cleanId = String(tvId).trim().replace(/^tmdb-?/i, '');
+    this.normalizedSeasonsCache.delete(cleanId);
+    this.nonFlattenedShows.delete(cleanId);
+    for (const key of Array.from(this.seasonEpisodesCache.keys())) {
+      if (key.startsWith(`${cleanId}_s`)) {
+        this.seasonEpisodesCache.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Resolve sistemicamente temporadas reais de séries/animes que o TMDB achata em Season 1,
+   * utilizando o Episode Group oficial do tipo 6 ("Seasons") com enriquecimento opcional do Cinemeta
+   * para títulos genéricos ("Episódio 55") e fallbacks resilientes.
+   */
+  public async resolveNormalizedTvSeasons(
+    tvId: string | number,
+    preloadedTvData?: any
+  ): Promise<NormalizedShowSeasonsResult | null> {
+    const cleanId = String(tvId).trim().replace(/^tmdb-?/i, '');
+    if (!cleanId || !/^\d+$/.test(cleanId)) return null;
+
+    const cached = this.normalizedSeasonsCache.get(cleanId);
+    if (cached) {
+      const ttl = cached.hasOngoingOrFutureEpisodes
+        ? TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS
+        : TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+      if (Date.now() - cached.fetchedAt < ttl) {
+        return cached;
+      }
+    }
+
+    if (!preloadedTvData && this.nonFlattenedShows.has(cleanId)) {
+      return null;
+    }
+
+    if (this.inFlightNormalizedSeasons.has(cleanId)) {
+      return this.inFlightNormalizedSeasons.get(cleanId)!;
+    }
+
+    const workPromise = (async (): Promise<NormalizedShowSeasonsResult | null> => {
+      try {
+        let tvData = preloadedTvData;
+        if (!tvData || !tvData.episode_groups) {
+          try {
+            tvData = await this.request(`/tv/${cleanId}?append_to_response=external_ids,episode_groups`, 8000);
+          } catch {
+            // Se falhar o payload base do TMDB, ainda tentaremos fallbacks para franquias conhecidas
+          }
+        }
+
+        const imdbId: string | undefined =
+          tvData?.external_ids?.imdb_id ||
+          this.imdbCache.get(cleanId) ||
+          resolveCanonicalAnimeEntry({ tmdbId: cleanId })?.imdbId;
+
+        if (imdbId) {
+          this.imdbCache.set(cleanId, imdbId);
+        }
+
+        const shouldSplit = tvData ? shouldUseTmdbEpisodeGroupSplitting(tvData) : isKnownFlattenedTmdbShow(cleanId);
+        if (!shouldSplit && !isKnownFlattenedTmdbShow(cleanId)) {
+          if (tvData) {
+            this.nonFlattenedShows.add(cleanId);
+          }
+          return null;
+        }
+
+        let normalized: NormalizedShowSeasonsResult | null = null;
+
+        // 1. Primário: TMDB Episode Group oficial (type 6 = "Seasons")
+        const chosenGroup = selectCanonicalSeasonEpisodeGroup(tvData?.episode_groups?.results, cleanId);
+        if (chosenGroup) {
+          try {
+            const groupData = await this.request(`/tv/episode_group/${chosenGroup.id}`, 9000);
+            const rawGroups = Array.isArray(groupData?.groups) ? groupData.groups : [];
+            const needsTitleEnrichment = rawGroups.some((g: any) =>
+              Array.isArray(g?.episodes) && g.episodes.some((ep: any) =>
+                ep.season_number !== 0 && (!ep.name || isGenericEpisodeTitle(ep.name))
+              )
+            );
+
+            let cinemetaVideos: CinemetaMetaItem['videos'] | undefined;
+            if (needsTitleEnrichment && imdbId) {
+              const cineMeta = await this.getCinemetaMeta('series', imdbId, 4500);
+              cinemetaVideos = cineMeta?.videos;
+            }
+
+            normalized = normalizeTmdbEpisodeGroupResponse(cleanId, groupData, {
+              imdbId,
+              cinemetaVideos
+            });
+          } catch (err) {
+            console.warn(`[TMDB] Falha ao carregar Episode Group ${chosenGroup.id} (TV ${cleanId}):`, err);
+          }
+        }
+
+        // 2. Fallback A: Cinemeta (quando TMDB Episode Group indisponível para obra achatada conhecida)
+        if (!normalized && isKnownFlattenedTmdbShow(cleanId) && imdbId) {
+          try {
+            const cineMeta = await this.getCinemetaMeta('series', imdbId, 5500);
+            if (cineMeta?.videos && cineMeta.videos.length > 0) {
+              normalized = normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, {
+                tmdbId: cleanId,
+                imdbId
+              });
+            }
+          } catch {}
+        }
+
+        // 3. Fallback B: fatiamento canônico da Season 1 plana do TMDB
+        if (!normalized && isKnownFlattenedTmdbShow(cleanId)) {
+          try {
+            const flatSeason1 = await this.request(`/tv/${cleanId}/season/1`, 9000);
+            if (Array.isArray(flatSeason1?.episodes) && flatSeason1.episodes.length > 0) {
+              normalized = sliceFlatEpisodesByCanonicalSeasons(cleanId, flatSeason1.episodes);
+            }
+          } catch {}
+        }
+
+        if (normalized && normalized.seasons.length > 0) {
+          this.normalizedSeasonsCache.set(cleanId, normalized);
+          const ttlMs = normalized.hasOngoingOrFutureEpisodes
+            ? TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS
+            : TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+          const nowTs = Date.now();
+          for (const [sKey, eps] of Object.entries(normalized.episodesBySeason)) {
+            if (Array.isArray(eps) && eps.length > 0) {
+              this.seasonEpisodesCache.set(`${cleanId}_s${sKey}`, { eps, timestamp: nowTs, ttlMs });
+            }
+          }
+          return normalized;
+        }
+
+        return null;
+      } finally {
+        this.inFlightNormalizedSeasons.delete(cleanId);
+      }
+    })();
+
+    this.inFlightNormalizedSeasons.set(cleanId, workPromise);
+    return workPromise;
+  }
 
   private async request(endpoint: string, timeoutMs = 8000, signal?: AbortSignal): Promise<any> {
     const url = `${TMDB_BASE_URL}${endpoint}${endpoint.includes('?') ? '&' : '?'}api_key=${TMDB_API_KEY}&language=pt-BR`;
@@ -891,7 +1070,10 @@ class TMDBClientService {
   }> {
     const isMovie = mediaFormat === 'movie' || (mediaFormat !== 'series' && type === ContentType.MOVIE);
     const path = isMovie ? `/movie/${id}` : `/tv/${id}`;
-    const data = await this.request(`${path}?append_to_response=credits,external_ids,recommendations,similar,alternative_titles,translations`);
+    const appendFields = isMovie
+      ? 'credits,external_ids,recommendations,similar,alternative_titles,translations'
+      : 'credits,external_ids,recommendations,similar,alternative_titles,translations,episode_groups';
+    const data = await this.request(`${path}?append_to_response=${appendFields}`);
 
     const altTitles: string[] = [];
     if (data.alternative_titles) {
@@ -912,6 +1094,23 @@ class TMDBClientService {
         }
       });
     }
+
+    const cleanIdForEra = String(id).trim().replace(/^tmdb-?/i, '');
+    const canonicalAnime = !isMovie
+      ? resolveCanonicalAnimeEntry({
+          tmdbId: cleanIdForEra,
+          imdbId: data.external_ids?.imdb_id,
+          title: data.name || data.title,
+          originalTitle: data.original_name || data.original_title,
+          type,
+          mediaFormat
+        })
+      : null;
+
+    if (canonicalAnime?.aliases) {
+      canonicalAnime.aliases.forEach(a => altTitles.push(a));
+    }
+
     const uniqueAltTitles = Array.from(new Set(altTitles));
     data.alternateTitles = uniqueAltTitles;
     data.knownAliases = uniqueAltTitles;
@@ -919,10 +1118,14 @@ class TMDBClientService {
     if (Array.isArray(data.networks)) data.networks = data.networks;
 
     const formatted = formatContentItem(data, type);
-    const imdbId = data.external_ids?.imdb_id;
+    const imdbId = data.external_ids?.imdb_id || canonicalAnime?.imdbId;
     if (imdbId) {
       formatted.imdbId = imdbId;
       this.imdbCache.set(String(id), imdbId);
+      this.imdbCache.set(cleanIdForEra, imdbId);
+    }
+    if (canonicalAnime?.kitsuId) {
+      formatted.kitsuId = canonicalAnime.kitsuId;
     }
 
     const cast = (data.credits?.cast || []).slice(0, 5).map((c: any) => c.name);
@@ -939,8 +1142,18 @@ class TMDBClientService {
     let seasonsCount = data.number_of_seasons || data.seasons?.length || 1;
     let seasons = Array.isArray(data.seasons) ? [...data.seasons] : undefined;
 
+    // Normalização sistêmica de temporadas achatadas no TMDB (ex: animes com Episode Group tipo 6 "Seasons",
+    // como Diários de uma Apotecária TMDB 220542, Solo Leveling 127532, Frieren 209867, Dandadan 240411)
+    if (!isMovie && (shouldUseTmdbEpisodeGroupSplitting(data) || isKnownFlattenedTmdbShow(cleanIdForEra))) {
+      const normalizedSeasons = await this.resolveNormalizedTvSeasons(cleanIdForEra, data);
+      if (normalizedSeasons && normalizedSeasons.seasons.length > 0) {
+        seasons = normalizedSeasons.seasons;
+        seasonsCount = normalizedSeasons.seasons.length;
+        formatted.seasonsCount = seasonsCount;
+      }
+    }
+
     // Resolução Canônica para Séries de Múltiplas Eras (Doctor Who Moderno)
-    const cleanIdForEra = String(id).trim().replace(/^tmdb-?/i, '');
     if (cleanIdForEra === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId || formatted.imdbId === DOCTOR_WHO_CANONICAL.MODERN_2005.imdbId) {
       seasonsCount = Math.max(seasonsCount, DOCTOR_WHO_CANONICAL.MODERN_2005.presentationSeasonsCount);
       formatted.seasonsCount = seasonsCount;
@@ -1087,7 +1300,9 @@ class TMDBClientService {
 
   public async getSeasonEpisodes(tvId: string | number, seasonNumber: number): Promise<{
     id: string;
+    season?: number;
     number: number;
+    absoluteNumber?: number;
     title: string;
     description: string;
     image: string;
@@ -1098,10 +1313,11 @@ class TMDBClientService {
     const cleanId = String(tvId).trim().replace(/^tmdb-?/i, '');
     const cacheKey = `${cleanId}_s${seasonNumber}`;
 
-    // 1. Consulta em cache (TTL de 24 horas para episódios já lançados)
+    // 1. Consulta em cache (TTL adaptativo: 30min para temporadas em exibição, 24h para concluídas)
     const cached = this.seasonEpisodesCache.get(cacheKey);
     const now = Date.now();
-    if (cached && (now - cached.timestamp < 24 * 60 * 60 * 1000) && cached.eps.length > 0) {
+    const cachedTtl = cached?.ttlMs ?? TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+    if (cached && (now - cached.timestamp < cachedTtl) && cached.eps.length > 0) {
       return cached.eps;
     }
 
@@ -1112,6 +1328,23 @@ class TMDBClientService {
 
     const fetchPromise = (async () => {
       try {
+        // Interceptação sistêmica para séries/animes com temporadas achatadas no TMDB (Episode Group type 6 "Seasons")
+        if (this.normalizedSeasonsCache.has(cleanId) || isKnownFlattenedTmdbShow(cleanId)) {
+          const normalized = await this.resolveNormalizedTvSeasons(cleanId);
+          if (normalized) {
+            const seasonEps = normalized.episodesBySeason[seasonNumber] || [];
+            if (seasonEps.length > 0) {
+              const ttlMs = normalized.hasOngoingOrFutureEpisodes
+                ? TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS
+                : TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+              this.seasonEpisodesCache.set(cacheKey, { eps: seasonEps, timestamp: Date.now(), ttlMs });
+              return seasonEps;
+            }
+            // Temporada não existe na estrutura normalizada — nunca cair na Season 1 achatada!
+            return [];
+          }
+        }
+
         // Interceptação canônica para Doctor Who: Modern Continuity Temporadas 14 e 15 (TMDB 239770)
         if (cleanId === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId && seasonNumber >= 14) {
           const prodMapping = seriesSeasonMappingService.mapPresentationToProductionSeason(seasonNumber);
@@ -1120,6 +1353,7 @@ class TMDBClientService {
             if (prodData && Array.isArray(prodData.episodes) && prodData.episodes.length > 0) {
               const mapped = prodData.episodes.map((ep: any) => ({
                 id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
+                season: seasonNumber,
                 number: ep.episode_number,
                 title: ep.name || `Episódio ${ep.episode_number}`,
                 description: ep.overview || 'Sinopse oficial deste episódio não informada.',
@@ -1139,6 +1373,7 @@ class TMDBClientService {
           if (fallbackEps.length > 0) {
             const mapped = fallbackEps.map(ep => ({
               id: ep.id,
+              season: seasonNumber,
               number: ep.number,
               title: ep.title,
               description: ep.description,
@@ -1150,9 +1385,11 @@ class TMDBClientService {
             return mapped;
           }
         }
+
         const data = await this.request(`/tv/${cleanId}/season/${seasonNumber}`, 9000);
         const mapped = (data.episodes || []).map((ep: any) => ({
           id: `ep-${cleanId}-${seasonNumber}-${ep.episode_number}`,
+          season: seasonNumber,
           number: ep.episode_number,
           title: ep.name || `Episódio ${ep.episode_number}`,
           description: ep.overview || 'Sinopse oficial deste episódio não informada.',
@@ -1162,18 +1399,39 @@ class TMDBClientService {
           releaseDate: ep.air_date
         }));
 
+        // Proteção sistêmica para qualquer anime não mapeado cuja Season 1 no TMDB venha achatada (> 24 eps)
+        if (seasonNumber === 1 && mapped.length >= 25 && !this.nonFlattenedShows.has(cleanId)) {
+          const normalized = await this.resolveNormalizedTvSeasons(cleanId);
+          if (normalized && normalized.episodesBySeason[1]?.length) {
+            return normalized.episodesBySeason[1];
+          }
+        }
+
         if (mapped.length > 0) {
-          this.seasonEpisodesCache.set(cacheKey, { eps: mapped, timestamp: Date.now() });
+          const todayStr = new Date().toISOString().slice(0, 10);
+          const hasFuture = mapped.some((e: any) => !e.airDate || e.airDate > todayStr);
+          const ttlMs = hasFuture
+            ? TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS
+            : TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+          this.seasonEpisodesCache.set(cacheKey, { eps: mapped, timestamp: Date.now(), ttlMs });
           return mapped;
         }
         return [];
       } catch (err) {
         console.warn(`Erro ao carregar episódios da T${seasonNumber} (TMDB ID ${cleanId}):`, err);
+        // Se Season >= 2 retornou 404 no TMDB, verifica se a obra possui Episode Group de temporadas
+        if (seasonNumber >= 2 && !this.nonFlattenedShows.has(cleanId)) {
+          const normalized = await this.resolveNormalizedTvSeasons(cleanId);
+          if (normalized?.episodesBySeason[seasonNumber]?.length) {
+            return normalized.episodesBySeason[seasonNumber];
+          }
+        }
         if (cleanId === DOCTOR_WHO_CANONICAL.MODERN_2005.tmdbId && seasonNumber >= 14) {
           const fallbackEps = seriesSeasonMappingService.getVerifiedSeasonEpisodes(seasonNumber);
           if (fallbackEps.length > 0) {
             const mapped = fallbackEps.map(ep => ({
               id: ep.id,
+              season: seasonNumber,
               number: ep.number,
               title: ep.title,
               description: ep.description,
@@ -1189,25 +1447,23 @@ class TMDBClientService {
         if (cached && cached.eps.length > 0) {
           return cached.eps;
         }
-        // Fallback: tenta recuperar via Cinemeta se houver IMDb ID associado
+        // Fallback: tenta recuperar via Cinemeta normalizado se houver IMDb ID associado
         try {
           const imdbId = await this.getImdbId(cleanId, 'series');
           if (imdbId) {
             const cineMeta = await this.getCinemetaMeta('series', imdbId);
             if (cineMeta?.videos) {
-              const filtered = cineMeta.videos.filter(v => v.season === seasonNumber);
-              if (filtered.length > 0) {
-                const cineMapped = filtered.map(v => ({
-                  id: v.id || `${imdbId}:${v.season}:${v.number}`,
-                  number: v.number,
-                  title: v.name || v.title || `Episódio ${v.number}`,
-                  description: v.overview || v.description || 'Sinopse oficial via catálogo Stremio Cinemeta.',
-                  image: v.thumbnail || '',
-                  airDate: v.released,
-                  releaseDate: v.released
-                }));
-                this.seasonEpisodesCache.set(cacheKey, { eps: cineMapped, timestamp: Date.now() });
-                return cineMapped;
+              const normalizedCine = normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, {
+                tmdbId: cleanId,
+                imdbId
+              });
+              const cineSeasonEps = normalizedCine?.episodesBySeason[seasonNumber];
+              if (cineSeasonEps && cineSeasonEps.length > 0) {
+                const ttlMs = normalizedCine?.hasOngoingOrFutureEpisodes
+                  ? TMDBClientService.ONGOING_SEASON_CACHE_TTL_MS
+                  : TMDBClientService.COMPLETED_SEASON_CACHE_TTL_MS;
+                this.seasonEpisodesCache.set(cacheKey, { eps: cineSeasonEps, timestamp: Date.now(), ttlMs });
+                return cineSeasonEps;
               }
             }
           }
@@ -1224,7 +1480,9 @@ class TMDBClientService {
 
   public async getSeasonEpisodesByImdb(imdbId: string, seasonNumber: number): Promise<{
     id: string;
+    season?: number;
     number: number;
+    absoluteNumber?: number;
     title: string;
     description: string;
     image: string;
@@ -1239,20 +1497,13 @@ class TMDBClientService {
       if (eps && eps.length > 0) return eps;
     }
 
-    // 2. Fallback direto para o Cinemeta Stremio
+    // 2. Fallback direto normalizado para o Cinemeta Stremio
     const cineMeta = await this.getCinemetaMeta('series', imdbId);
     if (cineMeta?.videos) {
-      const filtered = cineMeta.videos.filter(v => v.season === seasonNumber);
-      if (filtered.length > 0) {
-        return filtered.map(v => ({
-          id: v.id || `${imdbId}:${v.season}:${v.number}`,
-          number: v.number,
-          title: v.name || v.title || `Episódio ${v.number}`,
-          description: v.overview || v.description || 'Sinopse oficial via catálogo Stremio Cinemeta.',
-          image: v.thumbnail || '',
-          airDate: v.released,
-          releaseDate: v.released
-        }));
+      const normalizedCine = normalizeCinemetaVideosToSeasons(imdbId, cineMeta.videos, { imdbId });
+      const seasonEps = normalizedCine?.episodesBySeason[seasonNumber];
+      if (seasonEps && seasonEps.length > 0) {
+        return seasonEps;
       }
     }
 

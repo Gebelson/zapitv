@@ -191,7 +191,10 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
   const initialAnimeMapping = useMemo(() => {
     return animeSeasonMappingService.resolveAnimeTmdbIdentity(initialItem);
   }, [initialItem]);
-  const defaultInitialSeason = initialSeason || initialAnimeMapping?.defaultSeason || 1;
+  const initialContinuity = useMemo(() => {
+    return storageService.getPlaybackContinuity(initialItem);
+  }, [initialItem]);
+  const defaultInitialSeason = initialSeason || (initialContinuity.hasStarted ? initialContinuity.season : undefined) || initialAnimeMapping?.defaultSeason || 1;
   const [currentSeason, setCurrentSeason] = useState(defaultInitialSeason);
   const initialPresentationSeasons = useMemo(() => {
     return seriesSeasonMappingService.getPresentationSeasonsCount(initialItem);
@@ -200,15 +203,20 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
     if (initialPresentationSeasons > 1) {
       return Array.from({ length: initialPresentationSeasons }, (_, i) => i + 1);
     }
+    if (initialAnimeMapping?.seasonsCount && initialAnimeMapping.seasonsCount > 1) {
+      const count = Math.max(initialItem.seasonsCount || 1, initialAnimeMapping.seasonsCount);
+      return Array.from({ length: count }, (_, i) => i + 1);
+    }
     if (initialItem.episodes && initialItem.episodes.length > 0) {
       const sSet = new Set(initialItem.episodes.map((e: any) => Number(e.season ?? 1)).filter((s: number) => s > 0));
       if (sSet.size > 0) return Array.from(sSet).sort((a: number, b: number) => a - b);
     }
-    const count = initialItem.seasonsCount || (initialAnimeMapping ? 3 : 1);
+    const count = initialItem.seasonsCount || 1;
     return Array.from({ length: Math.max(1, count) }, (_, i) => i + 1);
   });
   const [retryEpsTrigger, setRetryEpsTrigger] = useState(0);
   const [episodes, setEpisodes] = useState<any[]>([]);
+  const loadedEpisodesSeasonRef = useRef<number | null>(null);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(initialItem.type === ContentType.SERIES || initialItem.type === ContentType.ANIME);
   const pendingEpisodeFocus = useRef(Boolean(initialEpisode));
   const requestedEpisodeFocus = useRef(initialEpisode);
@@ -537,6 +545,7 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
 
           let sNums: number[] = [];
           if (details.seasons && details.seasons.length > 0) {
+            const availSet = new Set(episodeAvailabilityService.getAvailableSeasons(details.seasons, details.seasonsCount));
             sNums = Array.from(
               new Set<number>(
                 details.seasons
@@ -544,7 +553,7 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
                     const raw = typeof s === 'number' || typeof s === 'string' ? s : (s?.season_number ?? s?.seasonNumber);
                     return Number(raw);
                   })
-                  .filter((n: number): n is number => Number.isInteger(n) && n > 0)
+                  .filter((n: number): n is number => Number.isInteger(n) && n > 0 && availSet.has(n))
               )
             ).sort((a, b) => a - b);
           }
@@ -578,7 +587,9 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
   useEffect(() => {
     if (!isEpisodic) return;
     let active = true;
-    setIsLoadingEpisodes(true);
+    if (loadedEpisodesSeasonRef.current !== currentSeason) {
+      setIsLoadingEpisodes(true);
+    }
 
     const fetchEps = async () => {
       try {
@@ -614,18 +625,28 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
             totalEpisodesCount: (eps || []).length
           });
           if (airedEps.length > 0) {
+            loadedEpisodesSeasonRef.current = currentSeason;
             setEpisodes(airedEps);
           } else if ((eps || []).length === 0) {
-            // Preserva episódios se houver erro temporário de rede
-            setEpisodes(prev => prev.length > 0 ? prev : []);
+            // Preserva episódios em erro temporário SOMENTE se pertencerem à mesma temporada
+            if (loadedEpisodesSeasonRef.current === currentSeason) {
+              setEpisodes(prev => prev.length > 0 ? prev : []);
+            } else {
+              setEpisodes([]);
+            }
           } else {
+            loadedEpisodesSeasonRef.current = currentSeason;
             setEpisodes([]);
           }
           setIsLoadingEpisodes(false);
         }
       } catch {
         if (active) {
-          setEpisodes(prev => prev.length > 0 ? prev : []);
+          if (loadedEpisodesSeasonRef.current === currentSeason) {
+            setEpisodes(prev => prev.length > 0 ? prev : []);
+          } else {
+            setEpisodes([]);
+          }
           setIsLoadingEpisodes(false);
         }
       }
@@ -853,6 +874,7 @@ export const TvDetailsModal: React.FC<TvDetailsModalProps> = ({
                         uiSoundService.play('toggle');
                         pendingEpisodeFocus.current = true;
                         requestedEpisodeFocus.current = undefined;
+                        loadedEpisodesSeasonRef.current = null;
                         setIsLoadingEpisodes(true);
                         setEpisodes([]);
                         setStartIndex(0);

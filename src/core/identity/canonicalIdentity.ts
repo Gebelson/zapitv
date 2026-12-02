@@ -8,6 +8,14 @@ import { seriesSeasonMappingService } from '../series/seriesSeasonMappingService
 import { ContentItem, ContentType } from '../../../types';
 import { theatricalFilterService } from '../catalog/theatricalFilterService';
 import { canonicalCatalogMaster } from '../catalog/CanonicalCatalogMaster';
+import {
+  extractExplicitSeasonFromTitle,
+  isNonSeriesAnimeEntry,
+  normalizeUnicodeTitle,
+  resolveCanonicalAnimeEntry,
+  resolveCanonicalEpisodeCoordinates,
+  stripSeasonSuffixFromTitle
+} from '../anime/animeSeasonNormalizer';
 
 export interface CanonicalMediaIdentity {
   id: string;
@@ -22,6 +30,7 @@ export interface CanonicalMediaIdentity {
   type: ContentType;
   season?: number;
   episode?: number;
+  absoluteEpisode?: number;
   genres: string[];
   isChildFriendly: boolean;
   isTheatricalUnreleased: boolean;
@@ -41,24 +50,80 @@ const STOP_WORDS = new Set([
 
 export class CanonicalIdentityService {
   public isSameWork(
-    expected: Pick<ContentItem, 'title' | 'originalTitle' | 'year' | 'type'>,
-    candidate: Pick<ContentItem, 'title' | 'originalTitle' | 'year' | 'type'>
+    expected: Partial<ContentItem> & Pick<ContentItem, 'title' | 'originalTitle' | 'year' | 'type'>,
+    candidate: Partial<ContentItem> & Pick<ContentItem, 'title' | 'originalTitle' | 'year' | 'type'>
   ): boolean {
-    if (expected.type !== candidate.type) return false;
+    const expIsMovie = expected.type === ContentType.MOVIE || expected.mediaFormat === 'movie';
+    const candIsMovie = candidate.type === ContentType.MOVIE || candidate.mediaFormat === 'movie';
+    if (expIsMovie !== candIsMovie) return false;
+
+    if (isNonSeriesAnimeEntry(expected) !== isNonSeriesAnimeEntry(candidate)) return false;
+
     const era1 = seriesSeasonMappingService.identifyFranchiseVersion(expected);
     const era2 = seriesSeasonMappingService.identifyFranchiseVersion(candidate);
     if (era1 && era2 && era1 !== era2) return false;
-    if (expected.year && candidate.year && Math.abs(expected.year - candidate.year) > 1) return false;
-    const titles = [expected.title, expected.originalTitle].filter(Boolean).map(value => this.normalizeTitle(value!));
-    const candidates = [candidate.title, candidate.originalTitle].filter(Boolean).map(value => this.normalizeTitle(value!));
-    return titles.some(title => title.length >= 3 && candidates.includes(title));
+
+    // Correspondência canônica verificada de franquias de anime (ex: AniList S1/S2/S3 <-> TMDB 220542)
+    if (!expIsMovie && !candIsMovie) {
+      const canonExp = resolveCanonicalAnimeEntry(expected);
+      const canonCand = resolveCanonicalAnimeEntry(candidate);
+      if (canonExp && canonCand) {
+        return canonExp.canonicalSeriesId === canonCand.canonicalSeriesId;
+      }
+    }
+
+    if (expected.type !== candidate.type) return false;
+
+    // IDs externos confiáveis idênticos (quando ambos são do mesmo tipo)
+    if (expected.imdbId && candidate.imdbId && expected.imdbId.trim().toLowerCase() === candidate.imdbId.trim().toLowerCase()) {
+      return true;
+    }
+    if (expected.tmdbId && candidate.tmdbId && String(expected.tmdbId).trim() === String(candidate.tmdbId).trim()) {
+      return true;
+    }
+
+    const collectTitles = (obj: Partial<ContentItem>) => {
+      const raw = [
+        obj.title,
+        obj.originalTitle,
+        ...(obj.alternateTitles || []),
+        ...(obj.knownAliases || [])
+      ].filter((v): v is string => Boolean(v && v.trim()));
+      const normalized = new Set<string>();
+      for (const value of raw) {
+        const norm = this.normalizeTitle(value);
+        if (norm.length >= 3) normalized.add(norm);
+        const stripped = this.normalizeTitle(stripSeasonSuffixFromTitle(value));
+        if (stripped.length >= 3) normalized.add(stripped);
+      }
+      return normalized;
+    };
+
+    const titles = collectTitles(expected);
+    const candidates = collectTitles(candidate);
+    const hasTitleMatch = Array.from(titles).some(title => candidates.has(title));
+    if (!hasTitleMatch) return false;
+
+    if (expected.year && candidate.year && Math.abs(expected.year - candidate.year) > 1) {
+      // Permite diferença de ano apenas quando uma das entradas representa temporada sequencial de anime/série
+      const hasSeasonMarker = Boolean(
+        extractExplicitSeasonFromTitle(expected.title) ||
+        extractExplicitSeasonFromTitle(expected.originalTitle) ||
+        extractExplicitSeasonFromTitle(candidate.title) ||
+        extractExplicitSeasonFromTitle(candidate.originalTitle)
+      );
+      if (expIsMovie || !hasSeasonMarker) {
+        return false;
+      }
+    }
+    return true;
   }
   /**
    * Constrói a identidade canônica a partir de um ContentItem e parâmetros de episódio
    */
   public buildIdentity(
     item: ContentItem,
-    epParams?: { season: number; episode: number } | null
+    epParams?: { season: number; episode: number; absoluteEpisode?: number } | null
   ): CanonicalMediaIdentity {
     const genres = (item.genres || []).map(g => g.toLowerCase());
     
@@ -169,18 +234,30 @@ export class CanonicalIdentityService {
       aliases.push('whisper of the heart', 'mimi wo sumaseba', 'sussurros do coracao');
     }
 
+    const canonicalAnime = !isNonSeriesAnimeEntry(item) ? resolveCanonicalAnimeEntry(item) : null;
+    if (canonicalAnime?.aliases) {
+      canonicalAnime.aliases.forEach(a => aliases.push(a.toLowerCase()));
+    }
+
+    const resolvedImdb = item.imdbId || canonicalAnime?.imdbId;
+    const resolvedTmdb = item.tmdbId ? String(item.tmdbId) : canonicalAnime?.tmdbId;
+    const epCoords = epParams
+      ? resolveCanonicalEpisodeCoordinates({ ...item, tmdbId: resolvedTmdb, imdbId: resolvedImdb }, epParams.season, epParams.episode)
+      : undefined;
+    const absoluteEpisode = epParams?.absoluteEpisode ?? epCoords?.absoluteNumber;
+
     const canonicalId = item.canonicalId || canonicalCatalogMaster.buildCanonicalId(
       item.type,
-      item.imdbId ? 'imdb' : (item.aniListId ? 'anilist' : (item.tmdbId ? 'tmdb' : 'local')),
-      item.imdbId || item.aniListId || item.tmdbId || item.id,
+      resolvedImdb ? 'imdb' : (item.aniListId ? 'anilist' : (resolvedTmdb ? 'tmdb' : 'local')),
+      resolvedImdb || item.aniListId || resolvedTmdb || item.id,
       epParams
     );
 
     return {
       id: item.id,
       canonicalId,
-      tmdbId: item.tmdbId ? String(item.tmdbId) : undefined,
-      imdbId: item.imdbId,
+      tmdbId: resolvedTmdb,
+      imdbId: resolvedImdb,
       aniListId: item.aniListId,
       malId: item.malId,
       title: item.title,
@@ -189,6 +266,7 @@ export class CanonicalIdentityService {
       type: item.type,
       season: epParams?.season,
       episode: epParams?.episode,
+      absoluteEpisode,
       genres: item.genres || [],
       isChildFriendly,
       isTheatricalUnreleased,
@@ -197,18 +275,11 @@ export class CanonicalIdentityService {
   }
 
   /**
-   * Normaliza um título removendo pontuações, anos e tags de qualidade
+   * Normaliza um título removendo pontuações, anos e tags de qualidade,
+   * preservando letras Unicode (inclusive kanji/kana/hangul/cirílico).
    */
   public normalizeTitle(str: string): string {
-    return (str || '')
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '') // remove acentos
-      .replace(/\[[^\]]*\]/g, ' ')      // remove [1080p], [Dual], etc.
-      .replace(/\([^\)]*\)/g, ' ')      // remove (2026), etc.
-      .replace(/[^\w\s]/g, ' ')         // remove pontuações
-      .replace(/\s+/g, ' ')
-      .trim();
+    return normalizeUnicodeTitle(str);
   }
 
   /**

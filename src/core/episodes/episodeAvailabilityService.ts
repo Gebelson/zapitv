@@ -3,11 +3,13 @@ import { providerRegistry } from '../providers/providerRegistry';
 import { streamValidator } from '../providers/streamValidator';
 import { tmdbService } from '../tmdb/tmdbClient';
 import { VERIFIED_OPEN_ITEMS } from '../catalog/verifiedCatalog';
+import { isGenericEpisodeTitle, resolveCanonicalEpisodeCoordinates } from '../anime/animeSeasonNormalizer';
 
 export interface EpisodeItem {
   id: string;
   number: number;
   season?: number;
+  absoluteNumber?: number;
   title: string;
   description: string;
   image: string;
@@ -15,6 +17,7 @@ export interface EpisodeItem {
   releaseDate?: string;
   stillPath?: string;
   videoUrl?: string;
+  availabilityStatus?: 'aired' | 'upcoming' | 'unavailable';
 }
 
 export interface EpisodeSourceCacheEntry {
@@ -147,8 +150,70 @@ export class EpisodeAvailabilityService {
   }
 
   /**
+   * Classifica explicitamente o estado do episódio distinguindo:
+   * - 'published': já estreou oficialmente e não é indisponível confirmado
+   * - 'future': estreia futura ou placeholder não publicado
+   * - 'unavailable': já estreou, mas foi confirmado sem fonte reproduzível no cache
+   */
+  public classifyEpisodeStatus(
+    ep: {
+      number: number;
+      airDate?: string;
+      releaseDate?: string;
+      title?: string;
+      id?: string;
+      image?: string;
+      stillPath?: string;
+    },
+    options?: {
+      seriesId?: string;
+      season?: number;
+      seriesYear?: number;
+      isAfterFutureEpisode?: boolean;
+      hasAnyDatedEpisodeInSeason?: boolean;
+    }
+  ): 'published' | 'future' | 'unavailable' {
+    if (!Number.isInteger(ep.number) || ep.number < 1) return 'future';
+
+    const rawDate = ep.airDate || ep.releaseDate;
+    if (rawDate && typeof rawDate === 'string' && rawDate.trim()) {
+      const aired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate);
+      if (!aired) return 'future';
+    } else {
+      const hasImage = Boolean((ep.stillPath && ep.stillPath.length > 0) || (ep.image && ep.image.startsWith('http')));
+      const isGeneric = isGenericEpisodeTitle(ep.title);
+      if (options?.isAfterFutureEpisode || (options?.hasAnyDatedEpisodeInSeason && isGeneric && !hasImage)) {
+        return 'future';
+      }
+      const hasTitle = Boolean(ep.title && ep.title.trim().length > 0 && !/futuro|in[eé]dito|tba|tbd|a anunciar|placeholder|fict[ií]cio/i.test(ep.title));
+      const hasId = Boolean(ep.id && !ep.id.includes('placeholder'));
+      const isPastOrCurrentSeason = Boolean(options?.seriesYear && options.seriesYear <= new Date().getFullYear());
+      const hasOfficialEvidence = (hasTitle && (hasImage || hasId)) || (isPastOrCurrentSeason && (!isGeneric || hasImage));
+
+      const aired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, {
+        hasOfficialEvidence,
+        seriesYear: options?.seriesYear,
+        isAfterFutureEpisode: options?.isAfterFutureEpisode,
+        episodeTitle: ep.title
+      });
+      if (!aired) return 'future';
+    }
+
+    if (options?.seriesId && options?.season) {
+      const key = this.getEpisodeCacheKey(options.seriesId, options.season, ep.number);
+      const cached = this.cache.get(key);
+      if (cached && Date.now() < cached.expiresAt && cached.isConfirmedUnavailable && !cached.hasValidSource) {
+        return 'unavailable';
+      }
+    }
+
+    return 'published';
+  }
+
+  /**
    * Filtra uma lista de episódios brutos preservando rigorosamente a numeração original,
-   * removendo episódios que ainda não estrearam e placeholders fictícios.
+   * removendo episódios que ainda não estrearam, placeholders sem data (ex: Cour 2 futuro)
+   * e evitando duplicações por número de episódio dentro da temporada.
    * Não oculta episódios reais lançados apenas pela ausência de data individual em metadados.
    */
   public filterAiredEpisodes<T extends {
@@ -166,12 +231,28 @@ export class EpisodeAvailabilityService {
   ): T[] {
     if (!Array.isArray(episodes) || episodes.length === 0) return [];
 
-    let hasSeenFutureEpisode = false;
+    // Ordena por número relativo crescente para que episódios futuros bloqueiem corretamente placeholders subsequentes
+    const sorted = [...episodes].sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+    const hasAnyDatedEpisode = sorted.some(ep => Boolean((ep.airDate || ep.releaseDate || '').trim()));
 
-    return episodes.filter(ep => {
-      // 1. Rejeita números de episódio inválidos ou fictícios
-      if (!Number.isInteger(ep.number) || ep.number < 1) {
-        return false;
+    let firstFutureEpNum = Infinity;
+    for (const ep of sorted) {
+      if (!Number.isInteger(ep.number) || ep.number < 1) continue;
+      const rawDate = ep.airDate || ep.releaseDate;
+      if (rawDate && typeof rawDate === 'string' && rawDate.trim()) {
+        if (!this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate)) {
+          firstFutureEpNum = Math.min(firstFutureEpNum, ep.number);
+        }
+      }
+    }
+
+    const seenNumbers = new Set<number>();
+    const filtered: T[] = [];
+
+    for (const ep of sorted) {
+      // 1. Rejeita números de episódio inválidos, fictícios ou duplicados na temporada
+      if (!Number.isInteger(ep.number) || ep.number < 1 || seenNumbers.has(ep.number)) {
+        continue;
       }
 
       // 2. Verifica se a data cadastrada é explicitamente no futuro
@@ -179,29 +260,43 @@ export class EpisodeAvailabilityService {
       if (rawDate && typeof rawDate === 'string' && rawDate.trim()) {
         const isAired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate);
         if (!isAired) {
-          hasSeenFutureEpisode = true;
-          return false;
+          firstFutureEpNum = Math.min(firstFutureEpNum, ep.number);
+          continue;
         }
-        return true;
+        seenNumbers.add(ep.number);
+        filtered.push(ep);
+        continue;
       }
 
-      // 3. Caso sem data explícita: analisa evidências de existência oficial
-      const hasTitle = Boolean(ep.title && ep.title.trim().length > 0 && !/futuro|in[eé]dito|tba|tbd|a anunciar|placeholder|fict[ií]cio/i.test(ep.title));
+      // 3. Caso sem data explícita: bloqueia imediatamente se sucede episódio futuro ou se for placeholder genérico sem imagem
+      //    em uma temporada onde episódios lançados possuem data (ex: Cinemeta Cour 2 Abril 2027 "Episode 13..24" com released: null)
+      const isAfterFuture = ep.number >= firstFutureEpNum;
       const hasImage = Boolean((ep.stillPath && ep.stillPath.length > 0) || (ep.image && ep.image.startsWith('http')));
+      const isGeneric = isGenericEpisodeTitle(ep.title);
+      if (isAfterFuture || (hasAnyDatedEpisode && isGeneric && !hasImage)) {
+        continue;
+      }
+
+      const hasTitle = Boolean(ep.title && ep.title.trim().length > 0 && !/futuro|in[eé]dito|tba|tbd|a anunciar|placeholder|fict[ií]cio/i.test(ep.title));
       const hasId = Boolean(ep.id && !ep.id.includes('placeholder'));
       const isPastOrCurrentSeason = Boolean(seasonContext?.seriesYear && seasonContext.seriesYear <= new Date().getFullYear());
 
-      const hasOfficialEvidence = (hasTitle && (hasImage || hasId)) || isPastOrCurrentSeason;
+      const hasOfficialEvidence = (hasTitle && (hasImage || hasId)) || (isPastOrCurrentSeason && (!isGeneric || hasImage));
 
       const isAired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, {
         hasOfficialEvidence,
         seriesYear: seasonContext?.seriesYear,
-        isAfterFutureEpisode: hasSeenFutureEpisode,
+        isAfterFutureEpisode: isAfterFuture,
         episodeTitle: ep.title
       });
 
-      return isAired;
-    });
+      if (isAired) {
+        seenNumbers.add(ep.number);
+        filtered.push(ep);
+      }
+    }
+
+    return filtered;
   }
 
   /**
@@ -332,17 +427,20 @@ export class EpisodeAvailabilityService {
           }
         }
 
+        const coords = resolveCanonicalEpisodeCoordinates(item, season, episode);
+        const epParams = { season, episode, absoluteEpisode: coords.absoluteNumber };
+
         // Timeout seguro (12000ms) para acomodar consulta real de múltiplos provedores de streaming
         const streams = await Promise.race([
           providerRegistry.resolveStreams(
             mediaType,
-            { id: item.id, imdbId: targetImdbId, tmdbId: item.tmdbId, title: item.title, originalTitle: item.originalTitle },
+            { id: item.id, imdbId: targetImdbId || coords.imdbId, tmdbId: item.tmdbId || coords.tmdbId, title: item.title, originalTitle: item.originalTitle, year: item.year },
             { season, episode }
           ),
           new Promise<any[]>((_, reject) => setTimeout(() => reject(new Error('TIMEOUT_EP_CHECK')), 12000))
         ]);
 
-        const cleanStreams = streamValidator.filterCleanStreams(streams, item.title, item.originalTitle, undefined, { season, episode });
+        const cleanStreams = streamValidator.filterCleanStreams(streams, item.title, item.originalTitle, item.alternateTitles, epParams);
         const hasValidSource = cleanStreams.length > 0;
 
         const isRecent = this.isAiredRecently(airDate);
@@ -480,11 +578,13 @@ export class EpisodeAvailabilityService {
       }
 
       // Se a próxima temporada é conhecida como disponível, aponta para o primeiro episódio
-      // Para séries/animes com numeração absoluta contínua (ex: One Piece, onde curEpNum > 25 e não reinicia em 1):
-      const lastCurEpNum = Array.isArray(currentSeasonEpisodes) && currentSeasonEpisodes.length > 0
-        ? Math.max(...currentSeasonEpisodes.map(getEpNum))
-        : curEpNum;
-      const isContinuousNumbering = lastCurEpNum > 25 && curEpNum >= lastCurEpNum;
+      // Para séries/animes com numeração absoluta contínua (ex: One Piece, onde a temporada já começa > 1 ou excede 40 eps sem reiniciar em 1):
+      const curEpNums = Array.isArray(currentSeasonEpisodes) && currentSeasonEpisodes.length > 0
+        ? currentSeasonEpisodes.map(getEpNum).filter(n => n > 0)
+        : [curEpNum];
+      const firstCurEpNum = curEpNums.length > 0 ? Math.min(...curEpNums) : 1;
+      const lastCurEpNum = curEpNums.length > 0 ? Math.max(...curEpNums) : curEpNum;
+      const isContinuousNumbering = firstCurEpNum > 1 || (lastCurEpNum > 40 && curEpNum >= lastCurEpNum);
       const fallbackEp = isContinuousNumbering ? curEpNum + 1 : 1;
 
       let epTitle = `Temporada ${nextSeason} • Episódio ${fallbackEp}`;

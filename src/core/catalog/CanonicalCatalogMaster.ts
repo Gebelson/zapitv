@@ -21,6 +21,7 @@ import { adultContentService } from '../adult/AdultContentService';
 import { isCorruptedPosterUrl } from './PosterRecoveryService';
 import { FEATURED_CATALOG_ITEMS } from './featuredCatalogItems';
 import { filmesData } from '../../../constants';
+import { isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry } from '../anime/animeSeasonNormalizer';
 
 export interface CanonicalIdParsed {
   category: 'movie' | 'series' | 'anime';
@@ -156,8 +157,9 @@ export class CanonicalCatalogMaster {
     );
 
     const isAnimeFranchise = (
-      /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|my hero academia|boku no hero|attack on titan|shingeki no kyojin|fullmetal alchemist|hunter x hunter|tokyo ghoul|fairy tail|sword art online|evangelion|cowboy bebop|inuyasha|sailor moon|yu yu hakusho|steins;gate|code geass|chainsaw man|spy x family|solo leveling|black clover|vinland saga|frieren|dungeon meshi|mob psycho|haikyuu|gintama|berserk|slam dunk|akira|chihiro|totoro|mononoke|your name|kimi no na wa|suzume|boruto|dr\.?\s*stone)\b/i.test(titleLower) ||
-      /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|boku no hero|attack on titan|shingeki no kyojin|evangelion|chainsaw man|frieren|dr\.?\s*stone)\b/i.test(origLower)
+      /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|my hero academia|boku no hero|attack on titan|shingeki no kyojin|fullmetal alchemist|hunter x hunter|tokyo ghoul|fairy tail|sword art online|evangelion|cowboy bebop|inuyasha|sailor moon|yu yu hakusho|steins;gate|code geass|chainsaw man|spy x family|solo leveling|black clover|vinland saga|frieren|dungeon meshi|mob psycho|haikyuu|gintama|berserk|slam dunk|akira|chihiro|totoro|mononoke|your name|kimi no na wa|suzume|boruto|dr\.?\s*stone|dandadan|apothecary diaries|kusuriya no hitorigoto|di[aá]rios de uma apotec[aá]ria)\b/i.test(titleLower) ||
+      /\b(naruto|bleach|one piece|dragon ball|death note|jujutsu kaisen|demon slayer|kimetsu no yaiba|boku no hero|attack on titan|shingeki no kyojin|evangelion|chainsaw man|frieren|dr\.?\s*stone|dandadan|apothecary diaries|kusuriya no hitorigoto)\b/i.test(origLower) ||
+      /薬屋のひとりごと/.test(origLower)
     );
 
     // Se tiver marcação explícita de live-action ocidental, não é anime
@@ -414,6 +416,18 @@ export class CanonicalCatalogMaster {
     if (item.aniListId) {
       const found = this.indexByAniList.get(item.aniListId);
       if (found) return found;
+    }
+
+    if (item.type !== ContentType.MOVIE && item.mediaFormat !== 'movie' && !isNonSeriesAnimeEntry(item)) {
+      const canonAnime = resolveCanonicalAnimeEntry(item);
+      if (canonAnime) {
+        if (canonAnime.imdbId) {
+          const foundImdb = this.indexByImdb.get(canonAnime.imdbId.toLowerCase());
+          if (foundImdb) return foundImdb;
+        }
+        const foundTmdb = this.indexByTmdbSeries.get(canonAnime.tmdbId.toLowerCase());
+        if (foundTmdb) return foundTmdb;
+      }
     }
 
     if (item.tmdbId) {
