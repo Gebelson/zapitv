@@ -30622,6 +30622,271 @@ async function recordSourceEvidenceTransaction(connection, ticketId, outcome, de
   });
 }
 
+// src/server/fallback/embedMoviesPolicy.ts
+init_client();
+init_settings();
+var EMBED_MOVIES_SETTING_KEY = "embed_movies_fallback";
+var EMBED_MOVIES_OFFICIAL_ORIGIN = "https://myembed.biz";
+var EMBED_MOVIES_PROBE_TIMEOUT_MS = 5500;
+var EMBED_MOVIES_PROBE_CACHE_TTL_MS = 6e4;
+var POLICY_CACHE_TTL_MS = 3e3;
+var MAX_PROBE_CACHE_ENTRIES = 500;
+var cachedPolicy = null;
+var probeCache = /* @__PURE__ */ new Map();
+var SAFE_TMDB_ID_RE = /^[1-9]\d{0,9}$/;
+var SAFE_IMDB_ID_RE = /^tt\d{7,10}$/;
+function invalidateEmbedMoviesPolicyCache() {
+  cachedPolicy = null;
+}
+async function readEmbedMoviesGlobalPolicy(options) {
+  const now = Date.now();
+  if (!options?.bypassCache && cachedPolicy && cachedPolicy.expiresAt > now) {
+    return cachedPolicy.value;
+  }
+  const fallbackDefault = {
+    configured: false,
+    enabled: true,
+    version: 0,
+    updatedAt: null
+  };
+  const connection = getDatabase();
+  if (!connection) {
+    cachedPolicy = { value: fallbackDefault, expiresAt: now + POLICY_CACHE_TTL_MS };
+    return fallbackDefault;
+  }
+  try {
+    const setting = await readSetting(connection, EMBED_MOVIES_SETTING_KEY);
+    const enabled = setting && typeof setting.value === "object" && setting.value !== null && typeof setting.value.enabled === "boolean" ? Boolean(setting.value.enabled) : true;
+    const resolved = {
+      configured: Boolean(setting),
+      enabled,
+      version: setting?.version ?? 0,
+      updatedAt: typeof setting?.updatedAt === "number" ? new Date(setting.updatedAt).toISOString() : typeof setting?.updatedAt === "string" ? setting.updatedAt : null
+    };
+    cachedPolicy = { value: resolved, expiresAt: now + POLICY_CACHE_TTL_MS };
+    return resolved;
+  } catch {
+    return fallbackDefault;
+  }
+}
+function validateEmbedMoviesProbeParams(input) {
+  const rawType = typeof input.type === "string" ? input.type.trim().toLowerCase() : "";
+  const mediaType = rawType === "movie" || rawType === "filme" ? "movie" : rawType === "series" || rawType === "serie" || rawType === "tv" || rawType === "anime" ? "series" : null;
+  if (!mediaType) return null;
+  const rawId = typeof input.id === "string" ? input.id.trim() : typeof input.id === "number" ? String(input.id) : "";
+  if (!SAFE_TMDB_ID_RE.test(rawId) && !SAFE_IMDB_ID_RE.test(rawId)) {
+    return null;
+  }
+  if (mediaType === "movie") {
+    return { mediaType, id: rawId };
+  }
+  const seasonNum = Number(input.season);
+  const episodeNum = Number(input.episode);
+  if (!Number.isSafeInteger(seasonNum) || seasonNum < 1 || seasonNum > 200 || !Number.isSafeInteger(episodeNum) || episodeNum < 1 || episodeNum > 5e3) {
+    return null;
+  }
+  return {
+    mediaType,
+    id: rawId,
+    season: seasonNum,
+    episode: episodeNum
+  };
+}
+function buildOfficialEmbedMoviesUrl(params) {
+  if (params.mediaType === "movie") {
+    return `${EMBED_MOVIES_OFFICIAL_ORIGIN}/filme/${encodeURIComponent(params.id)}`;
+  }
+  return `${EMBED_MOVIES_OFFICIAL_ORIGIN}/serie/${encodeURIComponent(params.id)}/${params.season}/${params.episode}`;
+}
+function inspectFrameHeadersCompatibility(headers) {
+  const xfo = (headers.xFrameOptions || "").trim().toLowerCase();
+  if (xfo && (xfo.includes("deny") || xfo.includes("sameorigin"))) {
+    return { compatible: false, reason: "FRAME_BLOCKED_BY_XFO" };
+  }
+  const csp = (headers.contentSecurityPolicy || "").trim();
+  if (csp) {
+    const match = csp.match(/(?:^|;)\s*frame-ancestors\s+([^;]+)/i);
+    if (match) {
+      const directiveValue = match[1].trim().toLowerCase();
+      const tokens = directiveValue.split(/\s+/).filter(Boolean);
+      const allowsExternalFrame = tokens.includes("*") || tokens.includes("https:") || tokens.includes("http:");
+      if (!allowsExternalFrame) {
+        return { compatible: false, reason: "FRAME_BLOCKED_BY_CSP" };
+      }
+    }
+  }
+  return { compatible: true };
+}
+function inspectEmbedUpstreamHtml(html) {
+  const trimmed = (html || "").trim();
+  if (!trimmed) {
+    return { compatible: false, reason: "UPSTREAM_DECOY_OR_UNAVAILABLE" };
+  }
+  const antiSandboxPatterns = [
+    /sandbox\s+(?:is\s+not\s+allowed|not\s+supported|detected|blocked)/i,
+    /(?:remove|disable)\s+(?:the\s+)?sandbox/i,
+    /allow-popups.*required/i,
+    /top\.location\s*(?:\.href)?\s*=\s*window\.location/i
+  ];
+  if (antiSandboxPatterns.some((re) => re.test(trimmed))) {
+    return { compatible: false, reason: "SANDBOX_INCOMPATIBLE" };
+  }
+  if (trimmed.length < 80) {
+    return { compatible: false, reason: "UPSTREAM_DECOY_OR_UNAVAILABLE" };
+  }
+  const decoyOrErrorPatterns = [
+    /investidor\.blog/i,
+    /<title[^>]*>\s*404\b/i,
+    /p[áa]gina\s+n[ãa]o\s+encontrada/i,
+    /just a moment\.\.\./i,
+    /cf-browser-verification|challenge-platform/i,
+    /conteudo\s+indispon[ií]vel|conte[úu]do\s+n[ãa]o\s+encontrado/i
+  ];
+  if (decoyOrErrorPatterns.some((re) => re.test(trimmed))) {
+    return { compatible: false, reason: "UPSTREAM_DECOY_OR_UNAVAILABLE" };
+  }
+  const hasPlayerSignature = /<iframe\b/i.test(trimmed) || /id=["']video-player["']/i.test(trimmed) || /playerflix/i.test(trimmed) || /<video\b/i.test(trimmed);
+  if (!hasPlayerSignature) {
+    return { compatible: false, reason: "UPSTREAM_DECOY_OR_UNAVAILABLE" };
+  }
+  return { compatible: true };
+}
+async function probeEmbedMoviesUpstream(rawInput, deps) {
+  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const readPolicy = deps?.readPolicyImpl ?? (() => readEmbedMoviesGlobalPolicy());
+  const policy = await readPolicy();
+  if (!policy.enabled) {
+    return {
+      available: false,
+      sandboxCompatible: false,
+      provider: "embedmovies",
+      embedUrl: null,
+      reason: "DISABLED_BY_ADMIN",
+      checkedAt
+    };
+  }
+  const params = validateEmbedMoviesProbeParams(rawInput);
+  if (!params) {
+    return {
+      available: false,
+      sandboxCompatible: false,
+      provider: "embedmovies",
+      embedUrl: null,
+      reason: "INVALID_PARAMETERS",
+      checkedAt
+    };
+  }
+  const embedUrl = buildOfficialEmbedMoviesUrl(params);
+  const cacheKey = `${params.mediaType}:${params.id}:${params.season || 0}:${params.episode || 0}`;
+  const now = Date.now();
+  if (!deps?.bypassCache) {
+    const hit = probeCache.get(cacheKey);
+    if (hit && hit.expiresAt > now) {
+      return { ...hit.result, cached: true };
+    }
+  }
+  const fetchImpl = deps?.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), EMBED_MOVIES_PROBE_TIMEOUT_MS);
+  try {
+    const response2 = await fetchImpl(embedUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+        "Sec-Fetch-Dest": "iframe",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "cross-site",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      }
+    });
+    if (!response2.ok) {
+      const result2 = {
+        available: false,
+        sandboxCompatible: false,
+        provider: "embedmovies",
+        embedUrl: null,
+        reason: "UPSTREAM_HTTP_ERROR",
+        httpStatus: response2.status,
+        checkedAt
+      };
+      storeProbeCache(cacheKey, result2, now);
+      return result2;
+    }
+    const headerCheck = inspectFrameHeadersCompatibility({
+      xFrameOptions: response2.headers.get("x-frame-options"),
+      contentSecurityPolicy: response2.headers.get("content-security-policy")
+    });
+    if (!headerCheck.compatible) {
+      const result2 = {
+        available: false,
+        sandboxCompatible: false,
+        provider: "embedmovies",
+        embedUrl: null,
+        reason: headerCheck.reason || "FRAME_BLOCKED_BY_XFO",
+        httpStatus: response2.status,
+        checkedAt
+      };
+      storeProbeCache(cacheKey, result2, now);
+      return result2;
+    }
+    const html = (await response2.text()).slice(0, 64e3);
+    const htmlCheck = inspectEmbedUpstreamHtml(html);
+    if (!htmlCheck.compatible) {
+      const result2 = {
+        available: false,
+        sandboxCompatible: false,
+        provider: "embedmovies",
+        embedUrl: null,
+        reason: htmlCheck.reason || "UPSTREAM_DECOY_OR_UNAVAILABLE",
+        httpStatus: response2.status,
+        checkedAt
+      };
+      storeProbeCache(cacheKey, result2, now);
+      return result2;
+    }
+    const result = {
+      available: true,
+      sandboxCompatible: true,
+      provider: "embedmovies",
+      embedUrl,
+      reason: "VERIFIED_REACHABLE",
+      httpStatus: response2.status,
+      checkedAt
+    };
+    storeProbeCache(cacheKey, result, now);
+    return result;
+  } catch (err) {
+    const isAbort = err?.name === "AbortError" || /abort|timeout/i.test(String(err?.message || ""));
+    const result = {
+      available: false,
+      sandboxCompatible: false,
+      provider: "embedmovies",
+      embedUrl: null,
+      reason: isAbort ? "UPSTREAM_TIMEOUT" : "UPSTREAM_NETWORK_ERROR",
+      checkedAt
+    };
+    storeProbeCache(cacheKey, result, now, 15e3);
+    return result;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+function storeProbeCache(key, result, now, ttlMs = EMBED_MOVIES_PROBE_CACHE_TTL_MS) {
+  if (probeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
+    for (const [k, entry] of probeCache) {
+      if (entry.expiresAt <= now) probeCache.delete(k);
+    }
+    if (probeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
+      const firstKey = probeCache.keys().next().value;
+      if (firstKey) probeCache.delete(firstKey);
+    }
+  }
+  probeCache.set(key, { result, expiresAt: now + ttlMs });
+}
+
 // src/server/database/routes.ts
 var databaseRouter = Router();
 var HERO_KEY = "hero_carousel";
@@ -30743,6 +31008,52 @@ databaseRouter.put("/global-settings/section-titles", async (req, res) => {
     return res.json({ titles: saved.value, version: saved.version });
   } catch (error) {
     if (error instanceof SettingVersionConflict) return res.status(409).json({ error: error.message });
+    return res.status(503).json({ error: "N\xE3o foi poss\xEDvel salvar no banco. Tente novamente." });
+  }
+});
+databaseRouter.get("/global-settings/embed-movies-fallback", async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const policy = await readEmbedMoviesGlobalPolicy({ bypassCache: true });
+    return res.json(policy);
+  } catch {
+    return res.status(503).json({ error: "Banco de dados temporariamente indispon\xEDvel." });
+  }
+});
+databaseRouter.put("/global-settings/embed-movies-fallback", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const connection = getDatabase();
+  if (!connection) return res.status(503).json({ error: "Banco de dados n\xE3o configurado." });
+  let actorUid;
+  try {
+    actorUid = await authenticateAdmin(req.header("authorization"), req);
+  } catch {
+    return res.status(503).json({ error: "Verifica\xE7\xE3o de autentica\xE7\xE3o temporariamente indispon\xEDvel." });
+  }
+  if (!actorUid) return res.status(403).json({ error: "Autentica\xE7\xE3o administrativa necess\xE1ria." });
+  const { enabled, expectedVersion } = req.body || {};
+  if (typeof enabled !== "boolean" || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+    return res.status(400).json({ error: "Configura\xE7\xE3o do player alternativo inv\xE1lida." });
+  }
+  try {
+    const saved = await writeSetting(
+      connection,
+      EMBED_MOVIES_SETTING_KEY,
+      { enabled },
+      expectedVersion,
+      actorUid
+    );
+    invalidateEmbedMoviesPolicyCache();
+    return res.json({
+      configured: true,
+      enabled: Boolean(saved.value?.enabled),
+      version: saved.version,
+      updatedAt: typeof saved.updatedAt === "number" ? new Date(saved.updatedAt).toISOString() : saved.updatedAt ?? null
+    });
+  } catch (error) {
+    if (error instanceof SettingVersionConflict) {
+      return res.status(409).json({ error: error.message });
+    }
     return res.status(503).json({ error: "N\xE3o foi poss\xEDvel salvar no banco. Tente novamente." });
   }
 });
@@ -31794,12 +32105,12 @@ async function completeRecovery(db, token, password, confirmation) {
 // src/server/auth/authPolicyService.ts
 init_settings();
 var AUTH_POLICY_KEY = "auth_policy";
-var cachedPolicy = null;
+var cachedPolicy2 = null;
 var cachedPolicyExpiresAt = 0;
 async function getAuthPolicy(db) {
   const now = Date.now();
-  if (cachedPolicy && now < cachedPolicyExpiresAt) {
-    return cachedPolicy;
+  if (cachedPolicy2 && now < cachedPolicyExpiresAt) {
+    return cachedPolicy2;
   }
   const defaultPolicy = {
     mandatoryAuth: process.env.MANDATORY_AUTH !== "false",
@@ -31820,17 +32131,17 @@ async function getAuthPolicy(db) {
     const setting = await readSetting(db, AUTH_POLICY_KEY);
     if (setting && typeof setting.value === "object" && setting.value !== null) {
       const val = setting.value;
-      cachedPolicy = {
+      cachedPolicy2 = {
         mandatoryAuth: typeof val.mandatoryAuth === "boolean" ? val.mandatoryAuth : defaultPolicy.mandatoryAuth,
         version: setting.version,
         updatedAt: setting.updatedAt
       };
       cachedPolicyExpiresAt = now + 3e3;
-      return cachedPolicy;
+      return cachedPolicy2;
     }
   } catch {
   }
-  cachedPolicy = defaultPolicy;
+  cachedPolicy2 = defaultPolicy;
   cachedPolicyExpiresAt = now + 3e3;
   return defaultPolicy;
 }
@@ -31847,13 +32158,13 @@ async function setAuthPolicy(db, mandatoryAuth, actorUid = "admin", expectedVers
     versionToUse,
     actorUid
   );
-  cachedPolicy = {
+  cachedPolicy2 = {
     mandatoryAuth,
     version: result.version,
     updatedAt: result.updatedAt
   };
   cachedPolicyExpiresAt = Date.now() + 3e3;
-  return cachedPolicy;
+  return cachedPolicy2;
 }
 
 // src/server/auth/routes.ts
@@ -85278,6 +85589,13 @@ function createApp() {
     }
     return authenticateUser(req, res, next);
   });
+  app2.use("/api/fallback/embedmovies/check", async (req, res, next) => {
+    const policy = await getAuthPolicy().catch(() => ({ mandatoryAuth: false }));
+    if (!policy.mandatoryAuth) {
+      return next();
+    }
+    return authenticateUser(req, res, next);
+  });
   function resolveOpenItemStreams(rawId, seasonNum = 1, episodeNum = 1) {
     let cleanId = rawId.replace(/\.json$/, "");
     if (cleanId.includes(":")) {
@@ -85883,6 +86201,26 @@ ${s.name?.split("\n")[1] || "1080p"}`,
   app2.post("/api/admin/providers/reset-circuits", requireAdmin, (_req, res) => {
     authorizedAddonsRegistry.resetCircuitBreakers();
     return res.json({ success: true, message: "Circuit breakers reiniciados com sucesso", resetAt: (/* @__PURE__ */ new Date()).toISOString() });
+  });
+  app2.get("/api/fallback/embedmovies/check", async (req, res) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    if (!allowPublicRequest(`embedmovies:${req.ip || "unknown"}`, 40)) {
+      return res.status(429).set("Retry-After", "60").json({
+        available: false,
+        sandboxCompatible: false,
+        provider: "embedmovies",
+        embedUrl: null,
+        reason: "RATE_LIMITED",
+        checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
+    const result = await probeEmbedMoviesUpstream({
+      type: req.query.type,
+      id: req.query.id,
+      season: req.query.season,
+      episode: req.query.episode
+    });
+    return res.status(result.reason === "INVALID_PARAMETERS" ? 400 : 200).json(result);
   });
   app2.get("/api/admin/providers/proxy-diagnostics", requireAdmin, metadataProxyDiagnosticsHandler);
   app2.get("/api/admin/providers/health", requireAdmin, async (_req, res) => {

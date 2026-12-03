@@ -3,6 +3,11 @@ import { getDatabase } from './client';
 import { authenticateAdmin } from './firebaseAuth';
 import { readSetting, SettingVersionConflict, writeSetting } from './settings';
 import { issueSourceTicket, listRememberedSources, recordSourceEvidence, validSourceDescriptor, validSourceIdentity } from './sourceMemory';
+import {
+  EMBED_MOVIES_SETTING_KEY,
+  invalidateEmbedMoviesPolicyCache,
+  readEmbedMoviesGlobalPolicy,
+} from '../fallback/embedMoviesPolicy';
 
 export const databaseRouter = Router();
 const HERO_KEY = 'hero_carousel';
@@ -139,6 +144,60 @@ databaseRouter.put('/global-settings/section-titles', async (req, res) => {
     return res.json({ titles: saved.value, version: saved.version });
   } catch (error) {
     if (error instanceof SettingVersionConflict) return res.status(409).json({ error: error.message });
+    return res.status(503).json({ error: 'Não foi possível salvar no banco. Tente novamente.' });
+  }
+});
+
+databaseRouter.get('/global-settings/embed-movies-fallback', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const policy = await readEmbedMoviesGlobalPolicy({ bypassCache: true });
+    return res.json(policy);
+  } catch {
+    return res.status(503).json({ error: 'Banco de dados temporariamente indisponível.' });
+  }
+});
+
+databaseRouter.put('/global-settings/embed-movies-fallback', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const connection = getDatabase();
+  if (!connection) return res.status(503).json({ error: 'Banco de dados não configurado.' });
+
+  let actorUid: string | null;
+  try {
+    actorUid = await authenticateAdmin(req.header('authorization'), req);
+  } catch {
+    return res.status(503).json({ error: 'Verificação de autenticação temporariamente indisponível.' });
+  }
+  if (!actorUid) return res.status(403).json({ error: 'Autenticação administrativa necessária.' });
+
+  const { enabled, expectedVersion } = req.body || {};
+  if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+    return res.status(400).json({ error: 'Configuração do player alternativo inválida.' });
+  }
+
+  try {
+    const saved = await writeSetting(
+      connection,
+      EMBED_MOVIES_SETTING_KEY,
+      { enabled },
+      expectedVersion,
+      actorUid
+    );
+    invalidateEmbedMoviesPolicyCache();
+    return res.json({
+      configured: true,
+      enabled: Boolean((saved.value as any)?.enabled),
+      version: saved.version,
+      updatedAt:
+        typeof saved.updatedAt === 'number'
+          ? new Date(saved.updatedAt).toISOString()
+          : saved.updatedAt ?? null,
+    });
+  } catch (error) {
+    if (error instanceof SettingVersionConflict) {
+      return res.status(409).json({ error: error.message });
+    }
     return res.status(503).json({ error: 'Não foi possível salvar no banco. Tente novamente.' });
   }
 });
