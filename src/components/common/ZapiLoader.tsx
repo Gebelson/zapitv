@@ -76,7 +76,6 @@ export const ZapiLoader: React.FC<ZapiLoaderProps> = ({
               stroke-linejoin: round;
               stroke-dasharray: 240 760;
               animation: traceLoop-${cleanId} 2.2s linear infinite;
-              filter: drop-shadow(0 0 6px rgba(0, 163, 198, 0.6));
             }
 
             @keyframes traceLoop-${cleanId} {
