@@ -1,6 +1,11 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { fetchAdminAccounts, mergeAdminAccounts, type AdminAccount } from '../src/core/admin/adminAccountsClient';
+import {
+  fetchEmbedMoviesFallbackSetting,
+  saveEmbedMoviesFallbackSetting,
+} from '../src/core/admin/globalSettingsClient';
+import { EMBED_MOVIES_SANDBOX_ATTR } from '../src/core/fallback/embedMoviesFallbackService';
 import { createPortal } from 'react-dom';
 import { 
   Shield, Trash2, Search, Filter, Users, DollarSign, 
@@ -137,6 +142,77 @@ const AdminView: React.FC<AdminViewProps> = ({
   const [providers, setProviders] = useState<ProviderConfig[]>(() => providerRegistry.getProviders());
   const [configuringProvider, setConfiguringProvider] = useState<ProviderConfig | null>(null);
   const [providerConfigInput, setProviderConfigInput] = useState('');
+
+  // Reprodução Alternativa Global (EmbedMovies — último recurso isolado em sandbox)
+  const [embedFallbackEnabled, setEmbedFallbackEnabled] = useState<boolean>(true);
+  const [embedFallbackVersion, setEmbedFallbackVersion] = useState<number>(0);
+  const [embedFallbackUpdatedAt, setEmbedFallbackUpdatedAt] = useState<string | null>(null);
+  const [embedFallbackLoading, setEmbedFallbackLoading] = useState<boolean>(false);
+  const [embedFallbackSaving, setEmbedFallbackSaving] = useState<boolean>(false);
+  const [embedFallbackFeedback, setEmbedFallbackFeedback] = useState<{ type: 'ok' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'providers') return;
+    const controller = new AbortController();
+    let active = true;
+    setEmbedFallbackLoading(true);
+    fetchEmbedMoviesFallbackSetting(controller.signal)
+      .then((res) => {
+        if (!active) return;
+        setEmbedFallbackEnabled(Boolean(res.enabled));
+        setEmbedFallbackVersion(Number(res.version || 0));
+        setEmbedFallbackUpdatedAt(res.updatedAt || null);
+      })
+      .catch(() => {
+        if (active) {
+          setEmbedFallbackFeedback({
+            type: 'error',
+            message: 'Não foi possível ler o estado atual do fallback EmbedMovies.',
+          });
+        }
+      })
+      .finally(() => {
+        if (active) setEmbedFallbackLoading(false);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [activeTab]);
+
+  const handleToggleEmbedFallback = async () => {
+    if (embedFallbackSaving) return;
+    const nextValue = !embedFallbackEnabled;
+    setEmbedFallbackSaving(true);
+    setEmbedFallbackFeedback(null);
+    try {
+      const saved = await saveEmbedMoviesFallbackSetting(nextValue, embedFallbackVersion);
+      setEmbedFallbackEnabled(saved.enabled);
+      setEmbedFallbackVersion(saved.version);
+      setEmbedFallbackUpdatedAt(saved.updatedAt || null);
+      setEmbedFallbackFeedback({
+        type: 'ok',
+        message: saved.enabled
+          ? 'Fallback alternativo EmbedMovies ativado globalmente.'
+          : 'Fallback alternativo EmbedMovies desativado globalmente.',
+      });
+    } catch (err: any) {
+      setEmbedFallbackFeedback({
+        type: 'error',
+        message: err?.message || 'Erro ao atualizar configuração global do player alternativo.',
+      });
+      // Re-sincroniza versão em caso de conflito 409
+      fetchEmbedMoviesFallbackSetting()
+        .then((fresh) => {
+          setEmbedFallbackEnabled(Boolean(fresh.enabled));
+          setEmbedFallbackVersion(Number(fresh.version || 0));
+          setEmbedFallbackUpdatedAt(fresh.updatedAt || null);
+        })
+        .catch(() => {});
+    } finally {
+      setEmbedFallbackSaving(false);
+    }
+  };
 
   const handleOpenConfigModal = (p: ProviderConfig) => {
     setConfiguringProvider(p);
@@ -860,6 +936,83 @@ const AdminView: React.FC<AdminViewProps> = ({
       <div className="animate-in slide-in-from-bottom-4 duration-500">
         {activeTab === 'providers' ? (
           <div className="space-y-8">
+            {/* Controle administrativo global do player alternativo EmbedMovies (Regra 21) */}
+            <div
+              data-testid="admin-embed-movies-card"
+              className={`p-6 md:p-8 rounded-3xl border ${isDarkMode ? 'bg-[#151C26]/50 border-white/10' : 'bg-white shadow-xl border-gray-200'}`}
+            >
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1.5 max-w-2xl">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h3 className="text-lg font-black flex items-center gap-2">
+                      <Shield className="w-5 h-5 text-[#007df7]" /> Reprodução Alternativa via Iframe (EmbedMovies)
+                    </h3>
+                    <span
+                      data-testid="admin-embed-movies-status"
+                      className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                        embedFallbackEnabled
+                          ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                          : 'bg-red-500/15 text-red-400 border-red-500/30'
+                      }`}
+                    >
+                      {embedFallbackLoading
+                        ? 'Sincronizando...'
+                        : embedFallbackEnabled
+                          ? 'Ativado globalmente'
+                          : 'Desativado globalmente'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-400 leading-relaxed">
+                    Oferecido exclusivamente como último recurso após o esgotamento total dos addons e fontes convencionais do ZapiTV,
+                    somente para conteúdos autorizados no catálogo e mediante confirmação explícita do usuário.
+                  </p>
+                  <p className="text-[11px] text-gray-500 font-mono">
+                    Isolamento obrigatório: sandbox=&quot;{EMBED_MOVIES_SANDBOX_ATTR}&quot; · referrerpolicy=&quot;no-referrer&quot; · sem pop-ups, novas abas, top-navigation ou downloads.
+                  </p>
+                  {embedFallbackUpdatedAt && (
+                    <p className="text-[10px] text-gray-500">
+                      Versão {embedFallbackVersion} · Atualizado em {new Date(embedFallbackUpdatedAt).toLocaleString('pt-BR')}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={embedFallbackEnabled}
+                    data-testid="admin-embed-movies-toggle"
+                    disabled={embedFallbackLoading || embedFallbackSaving}
+                    onClick={handleToggleEmbedFallback}
+                    className={`px-5 py-2.5 rounded-full text-xs font-black uppercase tracking-wider transition-all cursor-pointer border disabled:opacity-50 disabled:cursor-not-allowed ${
+                      embedFallbackEnabled
+                        ? 'bg-red-500/15 hover:bg-red-500/25 text-red-300 border-red-500/40'
+                        : 'bg-[#007df7] hover:bg-[#0069d9] text-white border-[#007df7]/60 shadow-lg shadow-[#007df7]/25'
+                    }`}
+                  >
+                    {embedFallbackSaving
+                      ? 'Salvando...'
+                      : embedFallbackEnabled
+                        ? 'Desativar fallback'
+                        : 'Ativar fallback'}
+                  </button>
+                </div>
+              </div>
+
+              {embedFallbackFeedback && (
+                <div
+                  data-testid="admin-embed-movies-feedback"
+                  className={`mt-4 px-4 py-2.5 rounded-xl text-xs font-semibold border ${
+                    embedFallbackFeedback.type === 'ok'
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                      : 'bg-red-500/10 text-red-300 border-red-500/30'
+                  }`}
+                >
+                  {embedFallbackFeedback.message}
+                </div>
+              )}
+            </div>
+
             {/* Header info */}
             <div className={`p-8 rounded-3xl border ${isDarkMode ? 'bg-[#151C26]/40 border-gray-800' : 'bg-white shadow-xl'}`}>
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">

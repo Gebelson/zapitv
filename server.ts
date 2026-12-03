@@ -31,6 +31,7 @@ import { createMetadataProxy, getMetadataProxyDiagnostics, isAddonMetadataUrl, m
 import { authorizedAddonsRegistry, isAddonEligibleForStreams } from "./src/server/providers/authorizedAddonsRegistry.ts";
 import { parseRetryAfterMs } from "./src/core/stream-engine/providerScheduler.ts";
 import { epgSyncService } from "./src/server/livetv/epgSyncService.ts";
+import { probeEmbedMoviesUpstream } from "./src/server/fallback/embedMoviesPolicy.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -151,6 +152,13 @@ function createApp() {
   app.use('/api/sync', syncRouter);
   app.use('/api/stremio/:addon/stream', async (req, res, next) => {
     const policy = await getAuthPolicy();
+    if (!policy.mandatoryAuth) {
+      return next();
+    }
+    return authenticateUser(req, res, next);
+  });
+  app.use('/api/fallback/embedmovies/check', async (req, res, next) => {
+    const policy = await getAuthPolicy().catch(() => ({ mandatoryAuth: false }));
     if (!policy.mandatoryAuth) {
       return next();
     }
@@ -876,6 +884,29 @@ function createApp() {
   app.post("/api/admin/providers/reset-circuits", requireAdmin, (_req, res) => {
     authorizedAddonsRegistry.resetCircuitBreakers();
     return res.json({ success: true, message: "Circuit breakers reiniciados com sucesso", resetAt: new Date().toISOString() });
+  });
+
+  // Verificação isolada de disponibilidade e compatibilidade de sandbox do fallback EmbedMovies (último recurso)
+  app.get("/api/fallback/embedmovies/check", async (req, res) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    if (!allowPublicRequest(`embedmovies:${req.ip || "unknown"}`, 40)) {
+      return res.status(429).set("Retry-After", "60").json({
+        available: false,
+        sandboxCompatible: false,
+        provider: "embedmovies",
+        embedUrl: null,
+        reason: "RATE_LIMITED",
+        checkedAt: new Date().toISOString(),
+      });
+    }
+
+    const result = await probeEmbedMoviesUpstream({
+      type: req.query.type,
+      id: req.query.id,
+      season: req.query.season,
+      episode: req.query.episode,
+    });
+    return res.status(result.reason === "INVALID_PARAMETERS" ? 400 : 200).json(result);
   });
 
   app.get("/api/admin/providers/proxy-diagnostics", requireAdmin, metadataProxyDiagnosticsHandler);

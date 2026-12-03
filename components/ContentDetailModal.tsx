@@ -36,6 +36,13 @@ import { mobileFullscreenService } from '../src/core/mobile/mobileFullscreenServ
 import { getWatchRoute, getContentRoute, parseWatchRoute } from '../src/core/routes/navigationRoutes';
 import { useIsMobileViewport } from '../src/core/mobile/mobileViewportService';
 import { useExpandableSynopsis } from '../src/components/common/useExpandableSynopsis';
+import { authSyncService } from '../src/core/auth/authSyncService';
+import {
+  evaluateEmbedMoviesFallback,
+  type EmbedMoviesCanonicalDescriptor,
+} from '../src/core/fallback/embedMoviesFallbackService';
+import { EmbedFallbackConsentModal } from '../src/components/player/EmbedFallbackConsentModal';
+import { EmbedFallbackPlayer } from '../src/components/player/EmbedFallbackPlayer';
 
 const DetailModalTvButton: React.FC<{
   focusKey: string;
@@ -242,6 +249,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   const [verificationState, setVerificationState] = useState<VerificationState>('IDLE');
   const [engineRequestId, setEngineRequestId] = useState<string>('');
   const engineRequestIdRef = useRef<string>('');
+  const [embedFallbackStage, setEmbedFallbackStage] = useState<'idle' | 'checking' | 'consent' | 'playing'>('idle');
+  const [embedDescriptor, setEmbedDescriptor] = useState<EmbedMoviesCanonicalDescriptor | null>(null);
+  const embedFallbackAbortRef = useRef<AbortController | null>(null);
+  const embedFallbackStageRef = useRef<'idle' | 'checking' | 'consent' | 'playing'>('idle');
+  embedFallbackStageRef.current = embedFallbackStage;
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
   const [showWatchPartyModal, setShowWatchPartyModal] = useState(false);
   const isScheduledUnavailable = !catalogEligibilityService.isCatalogVisibleNow(item);
@@ -299,6 +311,16 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   const prefetchAbortControllerRef = useRef<AbortController | null>(null);
   const activePlaybackAbortControllerRef = useRef<AbortController | null>(null);
 
+  const resetEmbedFallback = useCallback(() => {
+    if (embedFallbackAbortRef.current) {
+      try { embedFallbackAbortRef.current.abort(); } catch {}
+      embedFallbackAbortRef.current = null;
+    }
+    embedFallbackStageRef.current = 'idle';
+    setEmbedFallbackStage('idle');
+    setEmbedDescriptor(null);
+  }, []);
+
   const cancelAllPendingRequests = useCallback(() => {
     prefetchGenerationRef.current++;
     if (prefetchAbortControllerRef.current) {
@@ -308,6 +330,10 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     if (activePlaybackAbortControllerRef.current) {
       try { activePlaybackAbortControllerRef.current.abort(); } catch {}
       activePlaybackAbortControllerRef.current = null;
+    }
+    if (embedFallbackAbortRef.current) {
+      try { embedFallbackAbortRef.current.abort(); } catch {}
+      embedFallbackAbortRef.current = null;
     }
     prefetchedSourcesRef.current = null;
   }, []);
@@ -563,6 +589,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     uiSoundService.play('detailClose');
     playbackRequestIdRef.current++;
     cancelAllPendingRequests();
+    resetEmbedFallback();
     if (engineRequestIdRef.current) {
       smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Modal fechado pelo usuário');
       engineRequestIdRef.current = '';
@@ -617,6 +644,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     mobileFullscreenService.exitMobileFullscreen({ force: true }).catch(() => {});
     playbackRequestIdRef.current++;
     cancelAllPendingRequests();
+    resetEmbedFallback();
     if (engineRequestIdRef.current) {
       smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Player encerrado pelo usuário');
       engineRequestIdRef.current = '';
@@ -687,6 +715,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
   useEffect(() => {
     const isWatch = parseWatchRoute(location.pathname).isWatch;
     if (!isWatch && isPlaying && !playerOnly) {
+      resetEmbedFallback();
       setIsPlaying(false);
       setResolvedStreams([]);
       isClosingRef.current = false;
@@ -1008,6 +1037,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
 
     setIsPlaying(true);
     setStreamResolutionError(null);
+    resetEmbedFallback();
 
     // Se for convidado em modo Transmissão do Host (WebRTC), não busca fontes no dispositivo do convidado
     if (watchPartyService.isConnected && !watchPartyService.isHost() && watchPartyService.isHostBroadcastMode()) {
@@ -1314,6 +1344,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
         onClick={() => {
           playbackRequestIdRef.current++;
           cancelAllPendingRequests();
+          resetEmbedFallback();
           if (engineRequestIdRef.current) {
             smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Troca rápida para título semelhante');
             engineRequestIdRef.current = '';
@@ -1386,13 +1417,94 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     );
   };
 
+  const handleAllSourcesExhausted = useCallback(() => {
+    if (embedFallbackStageRef.current !== 'idle') return;
+    const reqId = playbackRequestIdRef.current;
+    if (embedFallbackAbortRef.current) {
+      try { embedFallbackAbortRef.current.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    embedFallbackAbortRef.current = controller;
+    embedFallbackStageRef.current = 'checking';
+    setEmbedFallbackStage('checking');
+
+    const epParams = hasEpisodes
+      ? {
+          season: currentEpisodeParams?.season || currentSeason || 1,
+          episode: currentEpisodeParams?.episode || 1,
+        }
+      : null;
+
+    const owner = { itemKey: buildEpisodeOwnerKey(item), season: epParams?.season || currentSeason };
+    const loadedSeasonEpisodes = episodeGuardRef.current.hasLoaded(owner) ? episodes : [];
+    const matchingEpisode = epParams
+      ? loadedSeasonEpisodes.find((e) => e.number === epParams.episode) || null
+      : null;
+
+    evaluateEmbedMoviesFallback(item, epParams, {
+      signal: controller.signal,
+      authorizationContext: {
+        isWatchParty: Boolean(watchPartyService.getRoomState().isActive),
+        activeProfile: authSyncService.getState().activeProfile,
+        episodeMetadata: matchingEpisode as any,
+        availableSeasons: hasEpisodes ? availableSeasons : undefined,
+        knownEpisodeNumbers:
+          hasEpisodes && loadedSeasonEpisodes.length > 0
+            ? loadedSeasonEpisodes.map((e) => e.number)
+            : undefined,
+      },
+    })
+      .then((result) => {
+        if (controller.signal.aborted || reqId !== playbackRequestIdRef.current) return;
+        if (result.eligible && result.available && result.descriptor) {
+          setEmbedDescriptor(result.descriptor);
+          embedFallbackStageRef.current = 'consent';
+          setEmbedFallbackStage('consent');
+        } else {
+          embedFallbackStageRef.current = 'idle';
+          setEmbedFallbackStage('idle');
+          setEmbedDescriptor(null);
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted || reqId !== playbackRequestIdRef.current) return;
+        embedFallbackStageRef.current = 'idle';
+        setEmbedFallbackStage('idle');
+        setEmbedDescriptor(null);
+      });
+  }, [availableSeasons, currentEpisodeParams, currentSeason, episodes, hasEpisodes, item]);
+
+  const handleEmbedConsentBack = useCallback(() => {
+    // Regra 8: retorna à página anterior sem jamais carregar o iframe
+    resetEmbedFallback();
+    handleClosePlayer();
+  }, [handleClosePlayer, resetEmbedFallback]);
+
+  const handleEmbedConsentProceed = useCallback(() => {
+    if (!embedDescriptor) {
+      resetEmbedFallback();
+      return;
+    }
+    if (engineRequestIdRef.current) {
+      smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Transição para player alternativo');
+      engineRequestIdRef.current = '';
+      setEngineRequestId('');
+    }
+    if (activePlaybackAbortControllerRef.current) {
+      try { activePlaybackAbortControllerRef.current.abort(); } catch {}
+      activePlaybackAbortControllerRef.current = null;
+    }
+    embedFallbackStageRef.current = 'playing';
+    setEmbedFallbackStage('playing');
+  }, [embedDescriptor, resetEmbedFallback]);
+
   const isPlayerSurfaceActive = isPlaying || playerOnly;
 
   return (
     <div className={isPlayerSurfaceActive ? "zapi-watch-surface fixed inset-0 z-[2000] overflow-hidden bg-black select-none" : `fixed inset-0 z-[400] overflow-y-auto overflow-x-hidden no-scrollbar bg-black/80 backdrop-blur-md ${
       isClosing ? 'animate-out fade-out duration-300' : 'animate-in fade-in duration-300'
     }`}>
-      {isPlaying && (
+      {isPlaying && embedFallbackStage !== 'playing' && (
         <div key="modal-player-stage">
           <Suspense fallback={<div className="fixed inset-0 z-[500] bg-black flex items-center justify-center"><ZapiLoader size="lg" /></div>}>
             <ZapiPlayer 
@@ -1403,6 +1515,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               streamResolutionError={streamResolutionError}
               verificationState={verificationState}
               onRetrySources={() => {
+                resetEmbedFallback();
                 providerRegistry.invalidateCache(item);
                 prefetchedSourcesRef.current = null;
                 if (hasEpisodes && currentEpisodeParams) {
@@ -1410,6 +1523,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
                 }
                 startPlayback(currentEpisodeParams?.season, currentEpisodeParams?.episode, 'retry_playback', true);
               }}
+              onAllSourcesExhausted={handleAllSourcesExhausted}
               initialSeason={currentEpisodeParams?.season || (hasEpisodes ? 1 : undefined)}
               initialEpisode={currentEpisodeParams?.episode || (hasEpisodes ? 1 : undefined)}
               nextEpisodeInfo={nextEpisodeInfo}
@@ -1433,7 +1547,25 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               onSelectEpisode={hasEpisodes ? (season, episode) => handleEpisodeClick(season, episode) : undefined}
             />
           </Suspense>
+
+          {embedFallbackStage === 'consent' && embedDescriptor && (
+            <EmbedFallbackConsentModal
+              contentTitle={embedDescriptor.canonicalTitle}
+              season={embedDescriptor.presentationSeason ?? embedDescriptor.season}
+              episode={embedDescriptor.presentationEpisode ?? embedDescriptor.episode}
+              onBack={handleEmbedConsentBack}
+              onProceed={handleEmbedConsentProceed}
+            />
+          )}
         </div>
+      )}
+
+      {isPlaying && embedFallbackStage === 'playing' && embedDescriptor && (
+        <EmbedFallbackPlayer
+          key={`embed-fallback-${embedDescriptor.embedUrl}`}
+          descriptor={embedDescriptor}
+          onClose={handleClosePlayer}
+        />
       )}
       
       {playerOnly && !isPlaying && (

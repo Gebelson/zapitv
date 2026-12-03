@@ -62,3 +62,43 @@ export async function saveSectionTitles(titles: Record<string, string>, expected
   if (!response.ok) throw new Error(body?.error || 'Não foi possível salvar os títulos das seções.');
   return { configured: true, titles: body.titles, version: body.version };
 }
+
+export interface EmbedMoviesFallbackSettingResponse {
+  configured: boolean;
+  enabled: boolean;
+  version: number;
+  updatedAt?: string | null;
+}
+
+export async function fetchEmbedMoviesFallbackSetting(signal?: AbortSignal): Promise<EmbedMoviesFallbackSettingResponse> {
+  const response = await fetch('/api/db/global-settings/embed-movies-fallback', {
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('Não foi possível sincronizar a configuração do player alternativo.');
+  return response.json();
+}
+
+export async function saveEmbedMoviesFallbackSetting(
+  enabled: boolean,
+  expectedVersion: number
+): Promise<EmbedMoviesFallbackSettingResponse> {
+  const { auth } = await import('../../../firebase');
+  const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+  const response = await fetch('/api/db/global-settings/embed-movies-fallback', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    credentials: 'include',
+    body: JSON.stringify({ enabled, expectedVersion }),
+    signal: AbortSignal.timeout(10000),
+    cache: 'no-store',
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(body?.error || 'Não foi possível salvar a configuração do player alternativo.');
+  return {
+    configured: true,
+    enabled: Boolean(body.enabled),
+    version: Number(body.version || 0),
+    updatedAt: body.updatedAt ?? null,
+  };
+}

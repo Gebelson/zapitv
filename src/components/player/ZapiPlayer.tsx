@@ -94,6 +94,12 @@ interface ZapiPlayerProps {
   onSelectEpisode?: (season: number, episode: number) => void;
   initialResumeTime?: number;
   onUpdatePlaybackPosition?: (positionSeconds: number) => void;
+  onAllSourcesExhausted?: (info: {
+    failureCategory: 'NO_SOURCES_FOUND' | 'VERIFICATION_ERROR' | 'PLAYBACK_FAILURE' | 'UNAVAILABLE';
+    verificationState?: VerificationState;
+    hasStreams: boolean;
+    errorMessage?: string | null;
+  }) => void;
 }
 
 export type PlaybackPhase = 
@@ -166,7 +172,8 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   onNextEpisode,
   onSelectEpisode,
   initialResumeTime,
-  onUpdatePlaybackPosition
+  onUpdatePlaybackPosition,
+  onAllSourcesExhausted
 }) => {
   useEffect(() => uiSoundService.beginPlayback(), []);
   const isTvPlayback = (typeof window !== 'undefined' && window.location.pathname.startsWith('/tv')) || tvModeService.isTvMode();
@@ -460,8 +467,11 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
     setIsRetryingSources(false);
   }, [streams]);
 
+  const exhaustedNotifiedKeyRef = useRef<string>('');
+
   const handleRetrySources = useCallback(() => {
     if (isRetryingSources || !onRetrySources) return;
+    exhaustedNotifiedKeyRef.current = '';
     setIsRetryingSources(true);
     setHasError(false);
     setIsLoading(true);
@@ -493,6 +503,38 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   useEffect(() => {
     if (allSourcesFailed) uiSoundService.play('error');
   }, [allSourcesFailed]);
+
+  // Notifica esgotamento total das fontes convencionais apenas após encerrar busca, validação e tentativas de fallback.
+  useEffect(() => {
+    if (!onAllSourcesExhausted) return;
+    if (!allSourcesFailed || isLoadingStreams || isRetryingSources) return;
+    if (verificationState === 'IDLE' || verificationState === 'SEARCHING' || verificationState === 'RETRYING') {
+      return;
+    }
+    const key = `${item.id}|${initialSeason || 0}|${initialEpisode || 0}|${engineRequestId || ''}|${playbackSessionId || ''}`;
+    if (exhaustedNotifiedKeyRef.current === key) return;
+    exhaustedNotifiedKeyRef.current = key;
+    onAllSourcesExhausted({
+      failureCategory,
+      verificationState,
+      hasStreams: streams.length > 0,
+      errorMessage,
+    });
+  }, [
+    allSourcesFailed,
+    isLoadingStreams,
+    isRetryingSources,
+    verificationState,
+    item.id,
+    initialSeason,
+    initialEpisode,
+    engineRequestId,
+    playbackSessionId,
+    failureCategory,
+    streams.length,
+    errorMessage,
+    onAllSourcesExhausted,
+  ]);
 
   // Subtitles state — Integrado com persistência via SubtitlePreferenceService
   const [subtitlesList, setSubtitlesList] = useState<SubtitleTrack[]>([]);
