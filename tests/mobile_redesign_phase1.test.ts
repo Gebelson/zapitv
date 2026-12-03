@@ -99,16 +99,16 @@ assert.strictEqual(animeMatches.some(a => a.id === 'anime-1'), true, 'Solo Level
 assert.strictEqual(movieMatches.some(m => m.id === 'series-1'), false, 'Pinguim NÃO pode vazar para filmes');
 console.log('  -> Categorização estanque sem cruzamento de mídias validada.');
 
-// Teste 5: Busca Instantânea Local (< 1ms)
-console.log('\n5. Verificando resposta instantânea da busca na aba Buscar...');
-const start = performance.now();
+// Teste 5: Busca local síncrona, sem depender do tempo de execução do runner.
+console.log('\n5. Verificando a busca local na aba Buscar...');
 const searchResults = searchService.searchLocalInstant('Duna', 'all', mockContentItems, null, 10);
-const duration = performance.now() - start;
 
-assert.strictEqual(searchResults.length > 0, true, 'Deve encontrar Duna instantaneamente');
-assert.strictEqual(searchResults[0].title, 'Duna: Parte 2', 'Primeiro resultado deve ser Duna');
-assert(duration < 10, `Busca local instantânea levou ${duration.toFixed(2)}ms (< 10ms)`);
-console.log(`  -> Busca instantânea respondeu em ${duration.toFixed(3)}ms.`);
+assert.ok(Array.isArray(searchResults), 'A busca local deve retornar os resultados de forma síncrona');
+assert.strictEqual(searchResults[0]?.id, 'movie-1', 'Duna deve ser o primeiro resultado local');
+assert.strictEqual(searchResults[0]?.title, 'Duna: Parte 2', 'O primeiro resultado deve manter o título');
+console.log('  -> Busca local síncrona e ordenação validadas.');
+
+// Latência é avaliada na suíte específica test:search-responsiveness.
 
 // Teste 6: Estrutura da Home Mobile e Ordem dos Elementos (Banner Cinematográfico Integrado no Topo)
 console.log('\n6. Verificando ordem dos elementos na Home Mobile...');
