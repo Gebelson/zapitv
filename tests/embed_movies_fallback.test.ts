@@ -24,6 +24,7 @@ import {
   validateEmbedMoviesProbeParams,
 } from '../src/server/fallback/embedMoviesPolicy';
 import { isSourcePlayableHere } from '../src/core/providers/sourceReadiness';
+import { episodeAvailabilityService } from '../src/core/episodes/episodeAvailabilityService';
 
 const ROOT = process.cwd();
 
@@ -217,6 +218,22 @@ async function runTests() {
   );
   assert.equal(futureEpCheck.authorized, false);
   assert.equal(futureEpCheck.reason, 'FUTURE_OR_UNAVAILABLE_EPISODE');
+
+  // Regressão crítica: episódio já lançado cujo cache convencional falhou (recordEpisodeSourceFailed)
+  // DEVE permanecer autorizado para o fallback de último recurso.
+  const airedSeries = makeSeries();
+  episodeAvailabilityService.recordEpisodeSourceFailed(airedSeries.id, 1, 1, false);
+  const airedAfterConventionalFailure = checkEmbedMoviesAuthorization(
+    airedSeries,
+    { season: 1, episode: 1 },
+    { episodeMetadata: { number: 1, airDate: '2011-04-17', title: 'Winter Is Coming' } }
+  );
+  assert.equal(
+    airedAfterConventionalFailure.authorized,
+    true,
+    'Episódio já exibido após esgotamento convencional deve continuar elegível ao fallback EmbedMovies'
+  );
+  episodeAvailabilityService.invalidateEpisode(airedSeries.id, 1, 1);
 
   const watchPartyCheck = checkEmbedMoviesAuthorization(makeMovie(), null, { isWatchParty: true });
   assert.equal(watchPartyCheck.authorized, false);

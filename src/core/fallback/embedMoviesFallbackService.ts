@@ -275,6 +275,9 @@ export function checkEmbedMoviesAuthorization(
     }
 
     if (context?.episodeMetadata) {
+      // Nota: 'unavailable' em classifyEpisodeStatus significa ausência de fonte convencional
+      // recém-registrada por recordEpisodeSourceFailed (exatamente o gatilho do fallback);
+      // somente 'future' representa episódio ainda não lançado/não autorizado.
       const epStatus = episodeAvailabilityService.classifyEpisodeStatus(
         {
           number: episode.episode,
@@ -286,12 +289,10 @@ export function checkEmbedMoviesAuthorization(
           stillPath: context.episodeMetadata.stillPath,
         },
         {
-          seriesId: item.id,
-          season: episode.season,
           seriesYear: item.year,
         }
       );
-      if (epStatus === 'future' || epStatus === 'unavailable') {
+      if (epStatus === 'future') {
         return { authorized: false, reason: 'FUTURE_OR_UNAVAILABLE_EPISODE' };
       }
     }
