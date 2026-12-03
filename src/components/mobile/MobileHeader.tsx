@@ -12,7 +12,7 @@ interface MobileHeaderProps {
   isDarkMode?: boolean;
   onOpenNotifications?: () => void;
   onOpenProfile?: () => void;
-  scrollY?: number;
+  isScrolled?: boolean;
 }
 
 export const MobileHeader: React.FC<MobileHeaderProps> = ({
@@ -21,13 +21,12 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
   notifications = [],
   isDarkMode = true,
   onOpenProfile,
-  scrollY = 0
+  isScrolled = false
 }) => {
   const navigate = useNavigate();
   const [showNotifyPanel, setShowNotifyPanel] = useState(false);
   const [readNotifs, setReadNotifs] = useState<string[]>([]);
 
-  const isScrolled = scrollY > 20;
   const unreadCount = notifications.filter(n => !readNotifs.includes(n.id) && !n.read).length;
 
   const handleLogoClick = () => {

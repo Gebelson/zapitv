@@ -122,7 +122,7 @@ testAssert(
 
 testAssert(
   'viewContent em App.tsx retorna null no viewport mobile (evita execuções desnecessárias)',
-  appCode.includes('if (isWatchRoute || isMobileViewport) return null;')
+  appCode.includes('if (isTvRoute || isWatchRoute || isMobileViewport) return null;')
 );
 
 testAssert(

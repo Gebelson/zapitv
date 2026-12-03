@@ -399,6 +399,12 @@ export function isSpecialEpisodeGroupName(name?: string | null, order?: number):
   return /\b(?:specials?|especiais|especial|extras?|ovas?|onas?|movies?|filmes?|recaps?|shorts?|mini|prologue|pilots?)\b/i.test(n);
 }
 
+const indexedFranchises = VERIFIED_ANIME_FRANCHISES.map(franchise => ({
+  franchise,
+  aliases: new Set([franchise.canonicalTitle, franchise.originalTitle, ...franchise.aliases]
+    .map(normalizeUnicodeTitle).filter(alias => alias.length >= 3))
+}));
+
 /**
  * Resolve uma franquia verificada a partir de qualquer combinação de identificadores ou títulos estritos.
  * Rejeita explicitamente filmes, OVAs, ONAs e especiais da franquia.
@@ -443,7 +449,8 @@ export function findVerifiedAnimeFranchise(input: {
     if (m) kitsuId = parseInt(m[1], 10);
   }
 
-  for (const franchise of VERIFIED_ANIME_FRANCHISES) {
+  let candidates: Array<{ title: string; exact: string; stripped: string }> | undefined;
+  for (const { franchise, aliases } of indexedFranchises) {
     // 1. Checagem de exclusão explícita de derivados da franquia
     if (aniId && franchise.excludedAniListIds?.includes(aniId)) return null;
     if (kitsuId && franchise.excludedKitsuIds?.includes(kitsuId)) return null;
@@ -480,25 +487,18 @@ export function findVerifiedAnimeFranchise(input: {
     }
 
     // 4. Correspondência estrita por título/título original/aliases normalizados (com strip de sufixo de temporada)
-    const franchiseNormAliases = new Set(
-      [franchise.canonicalTitle, franchise.originalTitle, ...franchise.aliases]
-        .filter(Boolean)
-        .map(a => normalizeUnicodeTitle(a))
-        .filter(a => a.length >= 3)
-    );
-
-    const candidateTitles = [
+    candidates ??= [
       input.title,
       input.originalTitle,
       ...(input.alternateTitles || []),
       ...(input.knownAliases || [])
-    ].filter((v): v is string => Boolean(v && v.trim()));
+    ].filter((v): v is string => Boolean(v && v.trim())).map(title => ({
+      title, exact: normalizeUnicodeTitle(title), stripped: normalizeUnicodeTitle(stripSeasonSuffixFromTitle(title))
+    }));
 
-    for (const cand of candidateTitles) {
-      const normExact = normalizeUnicodeTitle(cand);
-      const normStripped = normalizeUnicodeTitle(stripSeasonSuffixFromTitle(cand));
-      if ((normExact && franchiseNormAliases.has(normExact)) || (normStripped && franchiseNormAliases.has(normStripped))) {
-        const inferred = extractExplicitSeasonFromTitle(cand)
+    for (const candidate of candidates) {
+      if (aliases.has(candidate.exact) || aliases.has(candidate.stripped)) {
+        const inferred = extractExplicitSeasonFromTitle(candidate.title)
           ?? extractExplicitSeasonFromTitle(input.title)
           ?? extractExplicitSeasonFromTitle(input.originalTitle);
         return { franchise, matchedSeason: inferred ?? undefined };

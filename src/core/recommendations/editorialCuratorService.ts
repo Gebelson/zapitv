@@ -126,16 +126,23 @@ export class EditorialCuratorService {
     // 1. RASTREADOR DE DISTRIBUIÇÃO EDITORIAL GLOBAL (Anti-Repetição entre Fileiras)
     // -------------------------------------------------------------------------
     const globalUsageMap = new Map<string, number>();
+    const identities = new Map<ContentItem, { keys: string[]; primary: string }>();
+    const identityOf = (item: ContentItem) => {
+      let identity = identities.get(item);
+      if (!identity) {
+        identity = { keys: getCanonicalKeysForItem(item), primary: this.getPrimaryCanonicalId(item) };
+        identities.set(item, identity);
+      }
+      return identity;
+    };
     const markCanonicalUsed = (item: ContentItem) => {
-      const keys = getCanonicalKeysForItem(item);
-      const primary = this.getPrimaryCanonicalId(item);
+      const { keys, primary } = identityOf(item);
       keys.forEach(k => globalUsageMap.set(k, (globalUsageMap.get(k) || 0) + 1));
       if (primary) globalUsageMap.set(primary, (globalUsageMap.get(primary) || 0) + 1);
     };
 
     const getCanonicalUsageCount = (item: ContentItem): number => {
-      const keys = getCanonicalKeysForItem(item);
-      const primary = this.getPrimaryCanonicalId(item);
+      const { keys, primary } = identityOf(item);
       let maxCount = 0;
       if (primary) maxCount = Math.max(maxCount, globalUsageMap.get(primary) || 0);
       for (const k of keys) {
@@ -661,7 +668,7 @@ export class EditorialCuratorService {
       const seenRowKeys = new Set<string>();
 
       const tryAddItem = (candItem: ContentItem) => {
-        const keys = getCanonicalKeysForItem(candItem);
+        const { keys } = identityOf(candItem);
         if (keys.some(k => seenRowKeys.has(k))) return false;
         keys.forEach(k => seenRowKeys.add(k));
         selectedItems.push(candItem);

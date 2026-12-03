@@ -73,6 +73,25 @@ export function sameContent(a: ContentItem, b: ContentItem): boolean {
   return contentAliases(a).some(id => ids.includes(id));
 }
 
+/** Preserve the first matching result, including aliases introduced by a discarded result. */
+export function uniqueByContentIdentity(items: readonly ContentItem[]): ContentItem[] {
+  const priorByAlias = new Map<string, ContentItem[]>();
+  const result: ContentItem[] = [];
+  for (const item of items) {
+    const aliases = contentAliases(item);
+    const duplicate = aliases.some(alias =>
+      priorByAlias.get(alias)?.some(previous => sameContent(previous, item))
+    );
+    if (!duplicate) result.push(item);
+    for (const alias of aliases) {
+      const prior = priorByAlias.get(alias);
+      if (prior) prior.push(item);
+      else priorByAlias.set(alias, [item]);
+    }
+  }
+  return result;
+}
+
 export function contentKey(item: ContentItem): string {
   const identity = item.canonicalId ? `canonical:${item.canonicalId}` : item.imdbId ? `imdb:${item.imdbId}` :
     item.tmdbId ? `tmdb:${item.tmdbId}` : item.aniListId ? `anilist:${item.aniListId}` :

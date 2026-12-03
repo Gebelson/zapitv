@@ -51,6 +51,7 @@ export const VirtualizedCatalogGrid: React.FC<VirtualizedCatalogGridProps> = ({
   });
 
   const [measuredCardHeight, setMeasuredCardHeight] = useState<number>(0);
+  const [viewportWidth, setViewportWidth] = useState(containerWidth);
 
   // Monitora largura do container de forma reativa com ResizeObserver
   useEffect(() => {
@@ -62,6 +63,7 @@ export const VirtualizedCatalogGrid: React.FC<VirtualizedCatalogGridProps> = ({
         const w = entry.contentRect.width;
         if (w > 0) {
           setContainerWidth(w);
+          setViewportWidth(window.innerWidth);
         }
       }
     });
@@ -69,7 +71,7 @@ export const VirtualizedCatalogGrid: React.FC<VirtualizedCatalogGridProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const { cols, gap } = useMemo(() => getGridColumns(containerWidth), [containerWidth]);
+  const { cols, gap } = getGridColumns(viewportWidth);
 
   // Altura teórica calculada por geometria pura: largura disponível dividida pelas colunas, proporção 2:3 + gap vertical
   const calculatedRowHeight = useMemo(() => {
@@ -240,7 +242,7 @@ export const VirtualizedCatalogGrid: React.FC<VirtualizedCatalogGridProps> = ({
         className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3 sm:gap-4 md:gap-5 lg:gap-6"
       >
         {visibleItems.map((item, idx) => {
-          const itemKey = `browse-${currentView}-${item.canonicalId || item.imdbId || item.tmdbId || item.id}`;
+          const itemKey = `browse-${currentView}-${item.type}-${item.id}`;
           return (
             <div
               key={itemKey}

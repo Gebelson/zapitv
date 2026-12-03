@@ -1,4 +1,4 @@
-import { sameContent } from '../../core/storage/watchState';
+import { uniqueByContentIdentity } from '../../core/storage/watchState';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Search, X, ArrowLeft, Delete, Sparkles, Trash2 } from 'lucide-react';
 import { ContentItem, Profile } from '../../../types';
@@ -458,7 +458,7 @@ export const TvSearchView: React.FC<TvSearchViewProps> = ({
   }, [query, selectedCategory, allContent, activeProfile]);
   const searchResults = useMemo(() => {
     if (!remoteResults || remoteResults.query !== query || remoteResults.category !== selectedCategory || remoteResults.profileId !== activeProfile?.id) return localResults;
-    return [...localResults, ...remoteResults.items].filter((item,index,items)=>!items.slice(0,index).some(previous=>sameContent(previous,item)));
+    return uniqueByContentIdentity([...localResults, ...remoteResults.items]);
   }, [localResults, remoteResults, query, selectedCategory, activeProfile?.id]);
 
   useEffect(() => {

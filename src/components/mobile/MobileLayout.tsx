@@ -84,7 +84,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
 }) => {
   const location = useLocation();
   const navigate = useNavigate();
-  const [scrollY, setScrollY] = useState(0);
+  const [isHeaderScrolled, setHeaderScrolled] = useState(false);
   const [isGenreMenuOpen, setIsGenreMenuOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -125,7 +125,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
   // Monitora rolagem para efeitos do header
   useEffect(() => {
     const handleScroll = () => {
-      setScrollY(window.scrollY);
+      setHeaderScrolled(window.scrollY > 20);
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
@@ -155,7 +155,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
       containerRef.current.scrollTop = 0;
     }
 
-    setScrollY(0);
+    setHeaderScrolled(false);
 
     // Restaura o estilo de scrollBehavior anterior
     if (htmlEl) {
@@ -222,7 +222,7 @@ export const MobileLayout: React.FC<MobileLayoutProps> = ({
           activeProfile={activeProfile}
           notifications={notifications}
           isDarkMode={isDarkMode}
-          scrollY={scrollY}
+          isScrolled={isHeaderScrolled}
           onOpenProfile={() => handleSelectTab('my-zapitv')}
         />
       )}

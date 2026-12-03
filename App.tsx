@@ -2287,6 +2287,7 @@ const App: React.FC<{ initialState: any }> = ({ initialState }) => {
   const profileContinuity = useProfileContinuity(continuityCatalog, !isTvRoute && !isMobileViewport);
 
   const personalizedHomeRows = useMemo(() => {
+    if (currentView !== 'home' || isTvRoute || isWatchRoute) return [];
     const allAvailable = deduplicateContentItems([
       ...trendingItems,
       ...popularMovies,
@@ -2302,7 +2303,7 @@ const App: React.FC<{ initialState: any }> = ({ initialState }) => {
       activeProfile?.isChild === true,
       customSections
     );
-  }, [trendingItems, popularMovies, popularSeries, animeItems, content, continueWatchingList, activeProfile?.id, activeProfile?.isChild, customSections, catalogEligibilityVersion, profileContinuity.continueWatching]);
+  }, [currentView, isTvRoute, isWatchRoute, trendingItems, popularMovies, popularSeries, animeItems, content, activeProfile?.id, activeProfile?.isChild, customSections, catalogEligibilityVersion, profileContinuity.continueWatching]);
 
   const filteredContent = useMemo(() => {
     let baseFiltered = content;
@@ -2534,7 +2535,6 @@ const App: React.FC<{ initialState: any }> = ({ initialState }) => {
   }, [currentView, advanceCatalogWindow, visibleGridCount, filteredContent.length, isLoadingMore]);
 
   const renderContent = () => {
-    const gridClass = "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3 sm:gap-4 md:gap-5 lg:gap-6 px-3 sm:px-6 md:px-12 max-w-[2560px] mx-auto";
     const headerClass = `flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 md:gap-7 pb-4 mb-6 md:mb-10 px-3 sm:px-6 md:px-12 max-w-[2560px] mx-auto border-b ${isDarkMode ? 'border-white/10' : 'border-black/10'}`;
     const titleClass = `text-xl sm:text-2xl md:text-5xl font-black tracking-tight ${isDarkMode ? 'text-white' : 'text-gray-900'}`;
     const countClass = "text-xs md:text-sm font-bold opacity-50 uppercase tracking-widest mt-1 md:mt-2 block";
@@ -2597,19 +2597,18 @@ const App: React.FC<{ initialState: any }> = ({ initialState }) => {
              )}
 
              {filteredContent.length > 0 ? (
-               <div className={gridClass}>
-                  {filteredContent.map((item, idx) => (
-                    <ContentCard 
-                      key={`search-${item.imdbId || item.id}-${idx}`}
-                      item={item}
-                      isDarkMode={isDarkMode}
-                      onItemClick={handleSelectContent}
-                      isFavorite={favorites.includes(item.id)}
-                      isInList={myList.includes(item.id)}
-                      onToggleFavorite={toggleFavorite}
-                      onToggleList={toggleMyList}
-                    />
-                  ))}
+               <div className="px-3 sm:px-6 md:px-12 max-w-[2560px] mx-auto">
+                 <VirtualizedCatalogGrid
+                   items={filteredContent}
+                   currentView={`search-${submittedSearchQuery}`}
+                   scrollContainerRef={scrollContainerRef}
+                   isDarkMode={isDarkMode}
+                   onItemClick={handleSelectContent}
+                   favoritesSet={favoritesSet}
+                   myListSet={myListSet}
+                   onToggleFavorite={toggleFavorite}
+                   onToggleList={toggleMyList}
+                 />
                </div>
              ) : (
                 <div className="flex flex-col items-center justify-center py-24 text-center px-4">
@@ -3018,10 +3017,10 @@ const App: React.FC<{ initialState: any }> = ({ initialState }) => {
   };
 
   const viewContent = useMemo(() => {
-    if (isWatchRoute || isMobileViewport) return null;
+    if (isTvRoute || isWatchRoute || isMobileViewport) return null;
     return renderContent();
   }, [
-    isWatchRoute, isMobileViewport, currentView, submittedSearchQuery, liveSearchActors, activeActorId, isDarkMode, favorites, myList, selectedGenre,
+    isTvRoute, isWatchRoute, isMobileViewport, currentView, submittedSearchQuery, liveSearchActors, activeActorId, isDarkMode, favorites, myList, selectedGenre,
     currentUser, activeProfile, users, content, sectionTitles, customSections,
     filteredContent, visibleGridCount, trendingItems, popularMovies, popularSeries, animeItems,
     topRatedItems, featuredSelection, continueWatchingList, isLoadingMore,

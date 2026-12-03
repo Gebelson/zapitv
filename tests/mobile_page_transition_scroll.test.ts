@@ -68,8 +68,8 @@ assert.ok(
   'Deve restaurar scroll-behavior anterior após o reset'
 );
 assert.ok(
-  layoutCode.includes('setScrollY(0)'),
-  'Deve sincronizar setScrollY(0) imediatamente para o MobileHeader não piscar com estado anterior'
+  layoutCode.includes('setHeaderScrolled(false)'),
+  'Deve restaurar o estado do cabeçalho ao voltar ao topo'
 );
 console.log('  -> Neutralização de regras globais de animação e reset do header validados.');
 

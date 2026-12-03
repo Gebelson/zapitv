@@ -1,5 +1,5 @@
 import { ContentItem, ContentType } from '../../../types';
-import { contentKey, sameContent, selectContinuityHistory, type WatchProgress } from './watchState';
+import { contentKey, sameContent, selectContinuityHistory, uniqueByContentIdentity, type WatchProgress } from './watchState';
 import { contentPoster, hasContentTitle, mergeContinuityMetadata } from './continuityMetadata';
 
 export interface ContinuitySnapshot { progress: WatchProgress[]; continueWatching: ContentItem[]; history: ContentItem[]; myList: ContentItem[]; favorites: ContentItem[] }
@@ -68,9 +68,8 @@ export class ProfileContinuityService {
       const type = id.startsWith('anime:') || id.startsWith('anilist-') ? ContentType.ANIME : id.startsWith('series:') ? ContentType.SERIES : ContentType.MOVIE;
       return { id, canonicalId: id, title: 'Carregando informações…', type, image: '', year: 0, rating: 0, availabilityStatus: 'unavailable' } as ContentItem;
     });
-    const unique = (items: ContentItem[]) => items.filter((item,index)=>!items.slice(0,index).some(previous=>sameContent(previous,item)));
     return { progress: records, continueWatching: records.filter(p=>p.currentTime > 5 && p.percentage < 95).map(p=>p.item),
-      history: unique([...records.map(p=>p.item), ...metadata]), myList: unique(list(myList)), favorites: unique(list(favorites)) };
+      history: uniqueByContentIdentity([...records.map(p=>p.item), ...metadata]), myList: uniqueByContentIdentity(list(myList)), favorites: uniqueByContentIdentity(list(favorites)) };
   }
   public async enrich(snapshot: ContinuitySnapshot, isCurrent: () => boolean = () => true, onUpdate?: (snapshot: ContinuitySnapshot) => void): Promise<ContinuitySnapshot> {
     const updated = new Map<string, ContentItem>();

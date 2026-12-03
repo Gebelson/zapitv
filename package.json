@@ -153,7 +153,7 @@
     "test:desktop-player-pause": "tsx tests/desktop_player_pause_control.test.ts",
     "test:p1-stability": "tsx tests/p1_source_integrity.test.ts && tsx tests/p1_catalog_recovery.test.ts && tsx tests/p1_audio_track_identity.test.ts && tsx tests/p1_image_abort.test.ts && npm run test:audio-language-id",
     "test:profile-avatars": "tsx --test tests/profile_avatar_preservation.test.ts",
-    "test:continuity": "node --import tsx --test tests/cross_device_continuity.test.ts",
+    "test:continuity": "node --import tsx --test tests/cross_device_continuity.test.ts tests/content_identity_merge.test.ts",
     "test:continuity-browser": "node --import tsx tests/cross_device_continuity_browser.test.ts",
     "test:six-flows": "node --import tsx --test tests/auth_session_transport.test.ts tests/progress_scope_isolation.test.ts tests/six_flows_staging_guard.test.ts tests/tv_session_catalog_p0.test.ts",
     "test:six-flows-browser": "node --import tsx tests/six_flows_browser.test.ts",
