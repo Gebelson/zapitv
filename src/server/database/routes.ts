@@ -49,14 +49,34 @@ databaseRouter.post('/source-memory/tickets', async (req, res) => {
 
 databaseRouter.post('/source-memory/evidence', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const { ticket, outcome, startupMs, audioLanguage, quality } = req.body || {};
+  const {
+    ticket,
+    outcome,
+    startupMs,
+    audioLanguage,
+    quality,
+    observedHeight,
+    observedDurationSec,
+    observedCodec,
+    releaseTier,
+    failureCategory,
+  } = req.body || {};
   if (typeof ticket !== 'string' || ticket.length !== 36 ||
       !['success', 'startup_failure', 'playback_failure'].includes(outcome) ||
-      JSON.stringify(req.body).length > 1000) return res.status(400).json({ error: 'Evidência inválida.' });
+      JSON.stringify(req.body).length > 1400) return res.status(400).json({ error: 'Evidência inválida.' });
   const connection = getDatabase();
   if (!connection) return res.status(503).json({ error: 'Banco indisponível.' });
   try {
-    const result = await recordSourceEvidence(connection, ticket, outcome, { startupMs, audioLanguage, quality });
+    const result = await recordSourceEvidence(connection, ticket, outcome, {
+      startupMs,
+      audioLanguage,
+      quality,
+      observedHeight,
+      observedDurationSec,
+      observedCodec,
+      releaseTier,
+      failureCategory,
+    });
     return result === 'recorded' ? res.json({ recorded: true }) : res.status(409).json({ error: 'Evidência expirada ou já registrada.' });
   } catch { return res.status(503).json({ error: 'Não foi possível registrar a evidência.' }); }
 });

@@ -8,6 +8,7 @@ import { playbackOptimizerService } from '../playback/PlaybackOptimizerService';
 import { isSourcePlayableHere } from '../providers/sourceReadiness';
 import { deviceCapabilityDetector } from '../stream-engine/deviceCapabilityDetector';
 import { sourceQualityMemory } from '../stream-engine/sourceQualityMemory';
+import { evaluateSourceQualityEligibility, type ReleaseTier } from '../quality/mediaQualityPolicy';
 
 export interface SourceScoringResult {
   score: number;
@@ -18,6 +19,7 @@ export interface SourceScoringResult {
   audioAnalysis: AudioAnalysisResult;
   subtitleAnalysis: SubtitleAnalysisResult;
   codecInfo?: StreamCodecInfo;
+  releaseTier?: ReleaseTier;
   explanation: string;
 }
 
@@ -26,22 +28,24 @@ export interface SourceSelectionOptions {
   preferDubbed?: boolean;
   preferredQuality?: string;
   cacheKey?: string;
+  bypassCache?: boolean;
   identity?: CanonicalMediaIdentity;
 }
 
 const QUALITY_SCORES: Record<string, number> = {
-  '4K': 50,
-  '2160p': 50,
-  '1080p': 40,
-  '720p': 30,
-  '480p': 10,
-  'HD': 25,
-  'SD': 5
+  '4K': 1200,
+  '2160p': 1200,
+  '1080p': 1000,
+  '720p': 650,
+  '480p': 150,
+  'HD': 600,
+  'SD': 50
 };
 
-// Cache interno em memória
+// Cache interno em memória (TTL curto de 3 minutos + teto de 150 chaves para evitar URLs expiradas)
 const selectionCache = new Map<string, { streams: StremioStream[]; timestamp: number }>();
-const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hora
+const CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_SELECTION_CACHE_ENTRIES = 150;
 
 export class SourceSelectionService {
   /**
@@ -57,7 +61,32 @@ export class SourceSelectionService {
       preferredQuality?: string;
     }
   ): SourceScoringResult {
-    // 0. AVALIAÇÃO DE CONFIANÇA E IDENTIDADE DA OBRA
+    // 0. PORTÃO ELIMINATÓRIO DE QUALIDADE E ANTI-CAM (EXECUTADO ANTES DE QUALQUER PONTUAÇÃO!)
+    const identityMediaType = String(options.identity?.type || '').toLowerCase();
+    const qualityMediaType: 'movie' | 'series' | 'anime' =
+      identityMediaType === 'movie' || identityMediaType === 'filme'
+        ? 'movie'
+        : (identityMediaType === 'anime' ? 'anime' : 'series');
+    const qualityEval = evaluateSourceQualityEligibility(stream, {
+      targetTitle: options.identity?.title,
+      originalTitle: options.identity?.originalTitle,
+      mediaType: options.identity ? qualityMediaType : undefined
+    });
+    if (!qualityEval.eligible) {
+      return {
+        score: -1000000,
+        priority: 6,
+        confidence: 'REJECTED',
+        audioTier: 'foreign',
+        subtitleFormat: 'unknown',
+        audioAnalysis: { tier: 'foreign', isDubbed: false, isPtBr: false, isDualAudio: false, language: 'unknown', confidence: 0, reason: qualityEval.reason || 'Fonte proibida pela política de qualidade' },
+        subtitleAnalysis: { format: 'unknown', isHardsub: false, isClean: false, isSoftsub: false, hasPtSubtitle: false, confidence: 0, details: qualityEval.reason || 'Fonte proibida pela política de qualidade' },
+        releaseTier: qualityEval.releaseTier,
+        explanation: `🚫 REJEITADO (Política de Qualidade/CAM): ${qualityEval.reason || qualityEval.rejectionCode}`
+      };
+    }
+
+    // 0.1 AVALIAÇÃO DE CONFIANÇA E IDENTIDADE DA OBRA
     let confidence: SourceConfidence = 'PROVISIONAL';
     let confidenceBonus = 0;
     let confidenceExplanation = '';
@@ -139,9 +168,19 @@ export class SourceSelectionService {
       ))
     );
     if (isHardVideoOrContainerIncompat) {
-      // Incompatibilidade técnica definitiva com o dispositivo (MKV/HEVC/AV1/DTS/Torrent/Security) é eliminatória!
-      deviceCompatModifier = -120000;
-      deviceCompatExplanation = ` • Incompatível com dispositivo (${deviceCompat.reasons[0] || 'codec/container'})`;
+      // Incompatibilidade técnica definitiva com o dispositivo (MKV/HEVC/AV1/DTS/Torrent/Security) é ELIMINATÓRIA antes de qualquer pontuação!
+      return {
+        score: -120000,
+        priority: 6,
+        confidence,
+        audioTier: audio.tier,
+        subtitleFormat: sub.format,
+        audioAnalysis: audio,
+        subtitleAnalysis: sub,
+        codecInfo,
+        releaseTier: qualityEval.releaseTier,
+        explanation: `⛔ ELIMINADO (Incompatível com dispositivo): ${deviceCompat.reasons[0] || 'codec/container'}`
+      };
     }
 
     const providerId = stream.providerId;
@@ -173,16 +212,21 @@ export class SourceSelectionService {
 
     const combined = `${stream.name || ''} ${stream.title || ''} ${stream.description || ''}`.toLowerCase();
 
-    // Extrair bônus de qualidade (0 a 50 pontos)
-    let qualityBonus = 20;
-    for (const [qKey, qScore] of Object.entries(QUALITY_SCORES)) {
-      if (
-        combined.includes(qKey.toLowerCase()) ||
-        (stream.quality && stream.quality.toLowerCase().includes(qKey.toLowerCase()))
-      ) {
-        qualityBonus = qScore;
-        break;
-      }
+    // Extrair bônus de qualidade usando a resolução declarada limpa (sem falso positivo em HDCAM/HDTS/HDTC)
+    let qualityBonus = 100;
+    if (qualityEval.declaredQualityLabel && QUALITY_SCORES[qualityEval.declaredQualityLabel] !== undefined) {
+      qualityBonus = QUALITY_SCORES[qualityEval.declaredQualityLabel];
+    } else if (qualityEval.declaredResolutionHeight) {
+      if (qualityEval.declaredResolutionHeight >= 2160) qualityBonus = QUALITY_SCORES['4K'];
+      else if (qualityEval.declaredResolutionHeight >= 1080) qualityBonus = QUALITY_SCORES['1080p'];
+      else if (qualityEval.declaredResolutionHeight >= 720) qualityBonus = QUALITY_SCORES['720p'];
+      else if (qualityEval.declaredResolutionHeight >= 480) qualityBonus = QUALITY_SCORES['480p'];
+      else qualityBonus = QUALITY_SCORES['SD'];
+    }
+    if (qualityEval.sourceOrigin === 'verified_digital') {
+      qualityBonus += 800;
+    } else if (qualityEval.sourceOrigin === 'declared_digital') {
+      qualityBonus += 400;
     }
 
     // Respeita preferência explícita de qualidade quando informada
@@ -195,7 +239,7 @@ export class SourceSelectionService {
 
     if (netProfile.isSlowConnection || deviceProfile.hardwareTier === 'eco') {
       // Conexão lenta ou Fire TV eco: penaliza 4K/2160p (bitrate elevado que causa buffering/stuttering)
-      if (qualityBonus >= 50) {
+      if ((qualityEval.declaredResolutionHeight || 0) >= 2160) {
         networkBonus -= netProfile.isSlowConnection ? 25000 : 8000;
         networkExplanation = netProfile.isSlowConnection
           ? ' • 4K evitado em rede lenta'
@@ -205,7 +249,7 @@ export class SourceSelectionService {
       if (stream.sourceType === 'hls' || (stream.url && stream.url.includes('.m3u8'))) {
         networkBonus += netProfile.isSlowConnection ? 8000 : 3000;
         networkExplanation = ' • HLS ABR Priorizado';
-      } else if (qualityBonus <= 30 && netProfile.isSlowConnection) {
+      } else if ((qualityEval.declaredResolutionHeight || 0) > 0 && (qualityEval.declaredResolutionHeight || 0) <= 720 && netProfile.isSlowConnection) {
         networkBonus += 4000;
       }
     }
@@ -391,11 +435,24 @@ export class SourceSelectionService {
     const deviceKey = audioCodecService.getDeviceCacheKey();
     const effectiveCacheKey = options.cacheKey ? `${options.cacheKey}_${deviceKey}` : undefined;
 
-    // Cache hit (apenas se contiver streams válidos)
-    if (effectiveCacheKey) {
+    // Cache hit (apenas quando bypassCache não estiver ativo e sempre revalidando elegibilidade/quarentena atual)
+    if (effectiveCacheKey && !options.bypassCache) {
       const cached = selectionCache.get(effectiveCacheKey);
       if (cached && cached.streams.length > 0 && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-        return cached.streams;
+        const revalidated = cached.streams.filter(s =>
+          evaluateSourceQualityEligibility(s, {
+            targetTitle: options.identity?.title,
+            originalTitle: options.identity?.originalTitle
+          }).eligible
+        );
+        if (revalidated.length > 0) {
+          return [...revalidated].sort((a, b) => {
+            const aReady = isSourcePlayableHere(a);
+            const bReady = isSourcePlayableHere(b);
+            if (aReady !== bReady) return aReady ? -1 : 1;
+            return ((b as any)._smartScore || 0) - ((a as any)._smartScore || 0);
+          });
+        }
       }
     }
 
@@ -432,10 +489,15 @@ export class SourceSelectionService {
       _audioTier: item.evaluation.audioTier,
       _subtitleFormat: item.evaluation.subtitleFormat,
       _codecInfo: item.evaluation.codecInfo,
+      _releaseTier: item.evaluation.releaseTier,
       _scoreExplanation: item.evaluation.explanation
     }));
 
     if (effectiveCacheKey && rankedStreams.length > 0) {
+      if (selectionCache.size >= MAX_SELECTION_CACHE_ENTRIES) {
+        const oldestKey = selectionCache.keys().next().value;
+        if (oldestKey) selectionCache.delete(oldestKey);
+      }
       selectionCache.set(effectiveCacheKey, {
         streams: rankedStreams,
         timestamp: Date.now()

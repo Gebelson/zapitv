@@ -4,7 +4,7 @@
  * 
  * Funcionalidades:
  * 1. Descoberta Diária: Varre TMDB e AniList por filmes em lançamento digital, novas séries e animes da temporada.
- * 2. Filmes podem usar fontes CAM; outras validações de conteúdo continuam ativas.
+ * 2. Política estrita anti-CAM: fontes de gravação de cinema (CAM/HDCAM/TS/TC/Screener/Workprint) são categoricamente bloqueadas para filmes, séries e animes.
  * 3. Data de estreia: impede apenas filmes ainda não lançados.
  * 4. Validação Prévia de Reprodução: NUNCA adiciona uma obra sem fonte confirmada, compatível e autorizada.
  * 5. Novos Episódios: Atualiza séries e animes já catalogados com episódios recém-disponibilizados.
@@ -137,7 +137,11 @@ export class AutoReleaseService {
           year: candidate.year
         });
 
-        const cleanStreams = streams;
+        const cleanStreams = streams.filter(s => {
+          const isCam = CamBlockerEngine.isCamStream(s, candidate);
+          if (isCam) result.camSourcesBlocked++;
+          return !isCam;
+        });
 
         if (cleanStreams.length > 0) {
           // Identifica dublagem PT-BR
@@ -523,9 +527,11 @@ export class AutoReleaseService {
         { id: pending.id, imdbId: pending.imdbId, tmdbId: pending.tmdbId, title: pending.title }
       );
 
-      const cleanStreams = pending.type === ContentType.MOVIE
-        ? streams
-        : streams.filter(s => !CamBlockerEngine.isCamStream(s));
+      const cleanStreams = streams.filter(s => {
+        const isCam = CamBlockerEngine.isCamStream(s);
+        if (isCam) result.camSourcesBlocked++;
+        return !isCam;
+      });
 
       if (cleanStreams.length > 0) {
         // Reobtém os metadados reais antes de publicar uma obra pendente.

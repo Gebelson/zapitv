@@ -32,6 +32,7 @@ import { authorizedAddonsRegistry, isAddonEligibleForStreams } from "./src/serve
 import { parseRetryAfterMs } from "./src/core/stream-engine/providerScheduler.ts";
 import { epgSyncService } from "./src/server/livetv/epgSyncService.ts";
 import { probeEmbedMoviesUpstream } from "./src/server/fallback/embedMoviesPolicy.ts";
+import { evaluateSourceQualityEligibility } from "./src/core/quality/mediaQualityPolicy.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -461,16 +462,25 @@ function createApp() {
           if (data && Array.isArray(data.streams)) {
             upstreamStreams = data.streams
               .filter((s: any) => {
+                if (!evaluateSourceQualityEligibility(s).eligible) return false;
                 const text = `${s.name || ''} ${s.title || ''}`.toLowerCase();
-                return text.includes('dublado') || text.includes('dual') || text.includes('micolea') || text.includes('pt-br');
+                // Exige evidência explícita de dublagem PT-BR (nunca rotula bare "dual" ou "pt-br" legendado como dublado!)
+                const isSubOnly = /\b(legendado|leg\b|hardsub|softsub|subtitled|multi[-\s]?sub)\b/i.test(text);
+                const hasExplicitPtBrDub = /\b(dublado|dublagem|áudio\s*pt[-_]?br|audio\s*pt[-_]?br|dub\s*pt[-_]?br)\b/i.test(text) ||
+                  (/dual/i.test(text) && /\b(pt[-_]?br|portugu[eê]s|dublado)\b/i.test(text));
+                return hasExplicitPtBrDub && !isSubOnly;
               })
-              .map((s: any) => ({
-                ...s,
-                name: `🔊 Mico-Leão Dublado\n${s.name?.split('\n')[1] || '1080p'}`,
-                isPtBr: true,
-                isDubbed: true,
-                providerName: 'Mico-Leão Dublado'
-              }));
+              .map((s: any) => {
+                const text = `${s.name || ''} ${s.title || ''}`.toLowerCase();
+                const isConfirmedDub = /\b(dublado|dublagem|áudio\s*pt[-_]?br|audio\s*pt[-_]?br)\b/i.test(text);
+                return {
+                  ...s,
+                  name: `🔊 Mico-Leão Dublado\n${s.name?.split('\n')[1] || ''}`.trim(),
+                  isPtBr: isConfirmedDub,
+                  isDubbed: isConfirmedDub,
+                  providerName: 'Mico-Leão Dublado'
+                };
+              });
           }
         }
       } catch {}
@@ -497,8 +507,10 @@ function createApp() {
     });
   });
 
-  // Cache interno de streams enriquecidos (TTL: 1 hora) para mitigar rate-limit do upstream
+  // Cache interno de streams enriquecidos (TTL: 10 minutos, teto 256 entradas) para mitigar rate-limit sem reter URLs expiradas
   const showSubtitleStreamCache = new Map<string, { streams: any[]; timestamp: number }>();
+  const SHOW_SUBTITLE_CACHE_TTL_MS = 10 * 60 * 1000;
+  const SHOW_SUBTITLE_MAX_STALE_MS = 15 * 60 * 1000;
 
   app.get(["/api/stremio/show-subtitle-pt-br/stream/:type/:id.json", "/api/stremio/show-subtitle-pt-br/stream/:type/:id"], async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
@@ -508,8 +520,11 @@ function createApp() {
     const now = Date.now();
 
     const cached = showSubtitleStreamCache.get(cacheKey);
-    if (cached && (now - cached.timestamp < 60 * 60 * 1000) && cached.streams.length > 0) {
-      return res.json({ streams: cached.streams });
+    if (cached && (now - cached.timestamp < SHOW_SUBTITLE_CACHE_TTL_MS) && cached.streams.length > 0) {
+      const cleanCached = cached.streams.filter((s: any) => evaluateSourceQualityEligibility(s).eligible);
+      if (cleanCached.length > 0) {
+        return res.json({ streams: cleanCached });
+      }
     }
 
     // 1. Checar legendas PT-BR no OpenSubtitles v3 em paralelo
@@ -545,8 +560,11 @@ function createApp() {
       fetchUpstreamPromise
     ]);
 
-    // 3. Classificar e enriquecer streams com regras e badges do Show Subtitle PT-BR
-    const enriched = rawStreams.filter(isSafeLegitStream).map(s => {
+    // 3. Classificar e enriquecer streams com regras anti-CAM e badges do Show Subtitle PT-BR
+    const enriched = rawStreams
+      .filter(isSafeLegitStream)
+      .filter((s: any) => evaluateSourceQualityEligibility(s).eligible)
+      .map(s => {
       const classification = classifyStream(s, hasPtSub);
       return {
         ...s,
@@ -565,13 +583,20 @@ function createApp() {
     const sorted = sortStreamsByPtBrPriority(enriched, { preferDubbed: true, allowSubtitled: true, excludeYouTube: true });
 
     if (sorted.length > 0) {
+      if (showSubtitleStreamCache.size >= 256) {
+        const oldest = showSubtitleStreamCache.keys().next().value;
+        if (oldest) showSubtitleStreamCache.delete(oldest);
+      }
       showSubtitleStreamCache.set(cacheKey, { streams: sorted, timestamp: now });
       return res.json({ streams: sorted });
     }
 
-    // Se upstream falhou temporariamente (429/timeout), verifica se temos cache anterior
-    if (cached && cached.streams.length > 0) {
-      return res.json({ streams: cached.streams });
+    // Se upstream falhou temporariamente (429/timeout), só reutiliza cache recente (< 15m) e limpo de CAM
+    if (cached && cached.streams.length > 0 && (now - cached.timestamp < SHOW_SUBTITLE_MAX_STALE_MS)) {
+      const cleanCached = cached.streams.filter((s: any) => evaluateSourceQualityEligibility(s).eligible);
+      if (cleanCached.length > 0) {
+        return res.json({ streams: cleanCached });
+      }
     }
 
     res.json({ streams: sorted });
@@ -1381,7 +1406,10 @@ function createApp() {
           finalUrl,
           reason: `Erro HTTP ${status} retornado pelo servidor (${failureCategory})`
         };
-        cacheStreamValidation(cacheKey, result);
+        // Nunca cachear por 10m falhas transitórias (429/5xx) ou bloqueios dependentes do IP do servidor (401/403)!
+        if (status === 404 || status === 410 || status === 415) {
+          cacheStreamValidation(cacheKey, result);
+        }
         return res.json(result);
       }
 

@@ -166,6 +166,34 @@ export class SourceQualityMemory {
     this.persist();
   }
 
+  public recordPlaybackStable(
+    dim: SourceMemoryDimensionKey,
+    metrics: { bufferingMs?: number; watchDurationMs?: number },
+    now = Date.now()
+  ): void {
+    const rec = this.getOrCreate(dim, now);
+    // Incrementa apenas stablePlaybacks (sem duplicar confirmedPlaybacks!)
+    if (rec.confirmedPlaybacks === 0) {
+      rec.confirmedPlaybacks = 1;
+      rec.attempts = Math.max(rec.attempts, 1);
+    }
+    rec.stablePlaybacks = Math.min(rec.confirmedPlaybacks, rec.stablePlaybacks + 1);
+    rec.observedCompatible = true;
+    rec.consecutiveFailures = 0;
+    rec.lastSuccessAt = now;
+    rec.lastVerifiedAt = now;
+
+    if (typeof metrics.watchDurationMs === 'number' && metrics.watchDurationMs > 0) {
+      rec.totalWatchMs += metrics.watchDurationMs;
+      rec.totalBufferingMs += Math.max(0, metrics.bufferingMs || 0);
+      rec.bufferingRate = rec.totalWatchMs > 0
+        ? Number(Math.min(1, rec.totalBufferingMs / rec.totalWatchMs).toFixed(4))
+        : 0;
+    }
+
+    this.persist();
+  }
+
   public recordFailure(
     dim: SourceMemoryDimensionKey,
     input: {
@@ -176,7 +204,8 @@ export class SourceQualityMemory {
     },
     now = Date.now()
   ): void {
-    if (input.category === 'USER_CANCELLED') return;
+    // Cancelamento voluntário ou token assinado expirado (HTTP_AUTH) não degradam reputação do provedor!
+    if (input.category === 'USER_CANCELLED' || input.category === 'HTTP_AUTH') return;
     const rec = this.getOrCreate(dim, now);
     rec.attempts = Math.max(rec.attempts, rec.confirmedPlaybacks + rec.startupFailures + 1);
     if (input.phase === 'startup') rec.startupFailures += 1;

@@ -74,9 +74,19 @@ export const sourceReliability = sqliteTable('source_reliability', {
   status: text('status').notNull().default('provisional'),
   expiresAt: integer('expires_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
+  refVersion: integer('ref_version').notNull().default(1),
+  sourceFingerprint: text('source_fingerprint'),
+  releaseTier: text('release_tier').notNull().default('unknown'),
+  observedHeight: integer('observed_height'),
+  observedDurationSec: integer('observed_duration_sec'),
+  observedCodec: text('observed_codec'),
+  consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  lastFailureCategory: text('last_failure_category'),
+  qualityVerified: integer('quality_verified').notNull().default(0),
 }, (table) => [
   primaryKey({ columns: [table.canonicalId, table.mediaType, table.season, table.episode, table.providerId, table.sourceRef] }),
   index('source_reliability_lookup_idx').on(table.canonicalId, table.mediaType, table.season, table.episode, table.expiresAt),
+  index('source_reliability_v2_lookup_idx').on(table.canonicalId, table.mediaType, table.season, table.episode, table.refVersion, table.expiresAt),
 ]);
 
 // Short-lived, single-use evidence tickets. No account, IP, URL or watch history is stored.
@@ -91,6 +101,10 @@ export const sourceEvidenceTickets = sqliteTable('source_evidence_tickets', {
   format: text('format').notNull(),
   issuedAt: integer('issued_at').notNull(),
   outcome: text('outcome'),
+  refVersion: integer('ref_version').notNull().default(1),
+  sourceFingerprint: text('source_fingerprint'),
+  releaseTier: text('release_tier'),
+  declaredQuality: text('declared_quality'),
 }, (table) => [index('source_evidence_tickets_issued_idx').on(table.issuedAt)]);
 
 export const watchpartyRooms = sqliteTable('watchparty_rooms', {

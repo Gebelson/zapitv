@@ -415,8 +415,8 @@ var init_audioPreferenceService = __esm({
       /\[(?:por|pob|pt[-_]?br)[/+](?:jap|jpn|eng|ita|fre|ger|esp|en|ja)\]/i,
       /\b(?:jap|jpn|eng|ita|fre|ger|esp|en|ja)[/+](?:por|pob|pt[-_]?br)\b/i,
       /\b(?:por|pob|pt[-_]?br)[/+](?:jap|jpn|eng|ita|fre|ger|esp|en|ja)\b/i,
-      /\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b.*?\b(dublado|pt[-_]?br|portugu[eê]s|nacional|brazuca)\b/i,
-      /\b(dublado|pt[-_]?br|portugu[eê]s|nacional|brazuca)\b.*?\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b/i,
+      /\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b.*?\b(dublado|pt[-_]?br|portugu[eê]s|áudio\s*nacional|audio\s*nacional)\b/i,
+      /\b(dublado|pt[-_]?br|portugu[eê]s|áudio\s*nacional|audio\s*nacional)\b.*?\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b/i,
       /\[dual[-_\s]?audio\]\s*\[(?:dublado|pt[-_]?br)\]/i,
       /\[(?:dublado|pt[-_]?br)\]\s*\[dual[-_\s]?audio\]/i,
       /🇧🇷\s*(?:dual[-_\s]?audio|dual[-_\s]?áudio)/i,
@@ -429,15 +429,14 @@ var init_audioPreferenceService = __esm({
       { regex: /\b(dublado\s*pt[-_]?pt|dublagem\s*portuguesa|vers[aã]o\s*portuguesa)\b/i, lang: "pt-PT", name: "portugu\xEAs de Portugal" }
     ];
     EXPLICIT_DUBBED_PATTERNS = [
-      /\b(dublado|dublada|dublados|dublagem|dublagem\s*brasileira)\b/i,
+      /\b(dublado|dublada|dublados|dublagem|dublagem\s*brasileira|nacional)\b/i,
       /\[dublado\]/i,
       /\b(fhd[-_]?dublado|hd[-_]?dublado|web[-_]?dl[-_]?dublado|pt[-_]?br\s*dub)\b/i,
-      /\b(audio|áudio)\s*(?:pt[-_]?br|portugu[eê]s|nacional|brasil|brasileiro)\b/i,
-      /\b(?:pt[-_]?br|portugu[eê]s)\s*(?:audio|áudio)\b/i,
-      /\b(brazuca|nacional)\b/i,
+      /\b(audio|áudio)\s*[:=-]?\s*(?:pt[-_]?br|portugu[eê]s|nacional|brasil|brasileiro)\b/i,
+      /\b(?:pt[-_]?br|portugu[eê]s)\s*[:=-]?\s*(?:audio|áudio)\b/i,
       /🇧🇷\s*(?:dublado|dual|áudio|audio)/i,
       /🇧🇷.*?(?:dublado|dual|áudio|audio)/i,
-      /🌎\s*(?:portugu[eê]s|pt[-_]?br)/i
+      /🌎\s*(?:portugu[eê]s|pt[-_]?br)\s*(?:dublado|audio|áudio)/i
     ];
     DUBBED_PTBR_PATTERNS = [
       ...EXPLICIT_DUBBED_PATTERNS
@@ -445,8 +444,8 @@ var init_audioPreferenceService = __esm({
     PTBR_AUDIO_INDICATORS = [
       /\b(audio|áudio)\s*[:=-]?\s*(?:pt[-_]?br|portugu[eê]s|nacional|brasil|brasileiro)\b/i,
       /\b(?:pt[-_]?br|portugu[eê]s)\s*[:=-]?\s*(?:audio|áudio)\b/i,
-      /\b(dublagem\s*brasileira|brazuca|nacional)\b/i,
-      /🌎\s*(?:portugu[eê]s|pt[-_]?br)/i,
+      /\b(?:dublagem\s*brasileira|dublado\s*(?:em\s*)?(?:pt[-_]?br|portugu[eê]s|nacional|brasil))\b/i,
+      /🌎\s*(?:portugu[eê]s|pt[-_]?br)\s*(?:dublado|audio|áudio)/i,
       /\[(?:por|pob)\]\s*(?:audio|áudio)/i
     ];
     SUBTITLED_ONLY_PATTERNS = [
@@ -1665,7 +1664,8 @@ function findVerifiedAnimeFranchise(input) {
     const m = input.id.match(/^kitsu[-:](\d+)/i);
     if (m) kitsuId = parseInt(m[1], 10);
   }
-  for (const franchise of VERIFIED_ANIME_FRANCHISES) {
+  let candidates;
+  for (const { franchise, aliases } of indexedFranchises) {
     if (aniId && franchise.excludedAniListIds?.includes(aniId)) return null;
     if (kitsuId && franchise.excludedKitsuIds?.includes(kitsuId)) return null;
     const rawTitlesJoined = `${input.title || ""} ${input.originalTitle || ""}`;
@@ -1695,20 +1695,19 @@ function findVerifiedAnimeFranchise(input) {
     if (input.id === franchise.canonicalSeriesId || input.canonicalId === franchise.canonicalSeriesId) {
       return { franchise };
     }
-    const franchiseNormAliases = new Set(
-      [franchise.canonicalTitle, franchise.originalTitle, ...franchise.aliases].filter(Boolean).map((a) => normalizeUnicodeTitle(a)).filter((a) => a.length >= 3)
-    );
-    const candidateTitles = [
+    candidates ??= [
       input.title,
       input.originalTitle,
       ...input.alternateTitles || [],
       ...input.knownAliases || []
-    ].filter((v) => Boolean(v && v.trim()));
-    for (const cand of candidateTitles) {
-      const normExact = normalizeUnicodeTitle(cand);
-      const normStripped = normalizeUnicodeTitle(stripSeasonSuffixFromTitle(cand));
-      if (normExact && franchiseNormAliases.has(normExact) || normStripped && franchiseNormAliases.has(normStripped)) {
-        const inferred = extractExplicitSeasonFromTitle(cand) ?? extractExplicitSeasonFromTitle(input.title) ?? extractExplicitSeasonFromTitle(input.originalTitle);
+    ].filter((v) => Boolean(v && v.trim())).map((title) => ({
+      title,
+      exact: normalizeUnicodeTitle(title),
+      stripped: normalizeUnicodeTitle(stripSeasonSuffixFromTitle(title))
+    }));
+    for (const candidate of candidates) {
+      if (aliases.has(candidate.exact) || aliases.has(candidate.stripped)) {
+        const inferred = extractExplicitSeasonFromTitle(candidate.title) ?? extractExplicitSeasonFromTitle(input.title) ?? extractExplicitSeasonFromTitle(input.originalTitle);
         return { franchise, matchedSeason: inferred ?? void 0 };
       }
     }
@@ -1738,20 +1737,20 @@ function resolveCanonicalAnimeEntry(input) {
   };
 }
 function isKnownFlattenedTmdbShow(tmdbId) {
-  const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
-  if (!clean2) return false;
-  if (dynamicFlattenedTmdbShows.has(clean2)) return true;
-  return VERIFIED_ANIME_FRANCHISES.some((f) => f.tmdbId === clean2 && Boolean(f.tmdbEpisodeGroupId));
+  const clean = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
+  if (!clean) return false;
+  if (dynamicFlattenedTmdbShows.has(clean)) return true;
+  return VERIFIED_ANIME_FRANCHISES.some((f) => f.tmdbId === clean && Boolean(f.tmdbEpisodeGroupId));
 }
 function getPreferredEpisodeGroupId(tmdbId) {
-  const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
-  return VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean2)?.tmdbEpisodeGroupId;
+  const clean = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
+  return VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean)?.tmdbEpisodeGroupId;
 }
 function recordDynamicSeasonStructure(tmdbId, ranges, imdbId, options) {
-  const clean2 = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
-  if (!clean2 || !Array.isArray(ranges) || ranges.length === 0) return;
-  const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean2);
-  const existing = dynamicSeasonStructures.get(clean2) || [];
+  const clean = String(tmdbId || "").trim().replace(/^tmdb-?/i, "");
+  if (!clean || !Array.isArray(ranges) || ranges.length === 0) return;
+  const verifiedFranchise = VERIFIED_ANIME_FRANCHISES.find((f) => f.tmdbId === clean);
+  const existing = dynamicSeasonStructures.get(clean) || [];
   const mergedMap = /* @__PURE__ */ new Map();
   for (const r of existing) {
     mergedMap.set(r.seasonNumber, r);
@@ -1772,12 +1771,12 @@ function recordDynamicSeasonStructure(tmdbId, ranges, imdbId, options) {
     });
   }
   const sorted = Array.from(mergedMap.values()).sort((a, b) => a.seasonNumber - b.seasonNumber);
-  dynamicSeasonStructures.set(clean2, sorted);
+  dynamicSeasonStructures.set(clean, sorted);
   if (options?.isFlattened) {
-    dynamicFlattenedTmdbShows.add(clean2);
+    dynamicFlattenedTmdbShows.add(clean);
   }
   if (imdbId && /^tt\d+$/i.test(imdbId.trim())) {
-    dynamicImdbToTmdb.set(imdbId.trim().toLowerCase(), clean2);
+    dynamicImdbToTmdb.set(imdbId.trim().toLowerCase(), clean);
   }
 }
 function selectCanonicalSeasonEpisodeGroup(rawGroups, tmdbId) {
@@ -2157,7 +2156,7 @@ function resolveCanonicalEpisodeCoordinates(itemOrIds, season, episode) {
     imdbId: itemOrIds.imdbId
   });
 }
-var TMDB_IMAGE_BASE, APOTHECARY_DIARIES_CANONICAL, VERIFIED_ANIME_FRANCHISES, dynamicSeasonStructures, dynamicImdbToTmdb, dynamicFlattenedTmdbShows;
+var TMDB_IMAGE_BASE, APOTHECARY_DIARIES_CANONICAL, VERIFIED_ANIME_FRANCHISES, dynamicSeasonStructures, dynamicImdbToTmdb, dynamicFlattenedTmdbShows, indexedFranchises;
 var init_animeSeasonNormalizer = __esm({
   "src/core/anime/animeSeasonNormalizer.ts"() {
     init_types();
@@ -2276,6 +2275,10 @@ var init_animeSeasonNormalizer = __esm({
     dynamicSeasonStructures = /* @__PURE__ */ new Map();
     dynamicImdbToTmdb = /* @__PURE__ */ new Map();
     dynamicFlattenedTmdbShows = /* @__PURE__ */ new Set();
+    indexedFranchises = VERIFIED_ANIME_FRANCHISES.map((franchise) => ({
+      franchise,
+      aliases: new Set([franchise.canonicalTitle, franchise.originalTitle, ...franchise.aliases].map(normalizeUnicodeTitle).filter((alias) => alias.length >= 3))
+    }));
   }
 });
 
@@ -3567,6 +3570,103 @@ var init_tmdbClient = __esm({
   }
 });
 
+// src/core/time/trustedTimeService.ts
+var TrustedTimeService, trustedTimeService;
+var init_trustedTimeService = __esm({
+  "src/core/time/trustedTimeService.ts"() {
+    TrustedTimeService = class _TrustedTimeService {
+      constructor() {
+        this.serverOffsetMs = 0;
+        this.isSynchronized = false;
+        this.mockTimestamp = null;
+        this.syncPromise = null;
+        this.initSync();
+      }
+      static getInstance() {
+        if (!_TrustedTimeService.instance) {
+          _TrustedTimeService.instance = new _TrustedTimeService();
+        }
+        return _TrustedTimeService.instance;
+      }
+      /**
+       * Sincroniza o relógio do cliente com o servidor
+       */
+      async syncWithServer() {
+        if (typeof window === "undefined") return;
+        try {
+          const before = Date.now();
+          const res = await fetch("/api/time", { signal: AbortSignal.timeout(3e3) });
+          if (res.ok) {
+            const data = await res.json();
+            const after = Date.now();
+            const roundtrip = after - before;
+            const serverEpoch = typeof data.epoch === "number" ? data.epoch : Date.parse(data.iso || "");
+            if (!isNaN(serverEpoch)) {
+              this.serverOffsetMs = serverEpoch - (before + Math.floor(roundtrip / 2));
+              this.isSynchronized = true;
+            }
+          }
+        } catch {
+        }
+      }
+      initSync() {
+        if (typeof window !== "undefined") {
+          this.syncWithServer().catch(() => {
+          });
+          setInterval(() => {
+            this.syncWithServer().catch(() => {
+            });
+          }, 15 * 60 * 1e3);
+        }
+      }
+      /**
+       * Retorna o timestamp confiável atual (em milissegundos)
+       */
+      getNow() {
+        if (this.mockTimestamp !== null) {
+          return this.mockTimestamp;
+        }
+        return Date.now() + this.serverOffsetMs;
+      }
+      /**
+       * Retorna o objeto Date confiável atual
+       */
+      getDate() {
+        return new Date(this.getNow());
+      }
+      /**
+       * Retorna a string ISO-8601 correspondente ao tempo confiável
+       */
+      getIsoString() {
+        return new Date(this.getNow()).toISOString();
+      }
+      /**
+       * Define um timestamp simulado para fins de testes automatizados
+       */
+      setMockTime(time) {
+        if (time === null) {
+          this.mockTimestamp = null;
+          return;
+        }
+        if (typeof time === "string") {
+          const parsed = Date.parse(time);
+          if (isNaN(parsed)) throw new Error(`[TrustedTimeService] Data inv\xE1lida para mock: ${time}`);
+          this.mockTimestamp = parsed;
+        } else {
+          this.mockTimestamp = time;
+        }
+      }
+      /**
+       * Reseta qualquer mock de tempo ativo
+       */
+      resetMockTime() {
+        this.mockTimestamp = null;
+      }
+    };
+    trustedTimeService = TrustedTimeService.getInstance();
+  }
+});
+
 // src/core/catalog/BannedContentRegistry.ts
 var BANNED_PATTERNS, BannedContentRegistry, bannedContentRegistry;
 var init_BannedContentRegistry = __esm({
@@ -3610,24 +3710,24 @@ var init_BannedContentRegistry = __esm({
        */
       isBannedKeyOrId(keyOrId) {
         if (!keyOrId) return false;
-        const clean2 = String(keyOrId).trim().toLowerCase();
-        return BANNED_PATTERNS.some((pat) => pat.test(clean2));
+        const clean = String(keyOrId).trim().toLowerCase();
+        return BANNED_PATTERNS.some((pat) => pat.test(clean));
       }
       /**
        * Verifica se um título está banido
        */
       isBannedTitle(title) {
         if (!title) return false;
-        const clean2 = String(title).trim().toLowerCase();
-        return BANNED_PATTERNS.some((pat) => pat.test(clean2));
+        const clean = String(title).trim().toLowerCase();
+        return BANNED_PATTERNS.some((pat) => pat.test(clean));
       }
       /**
        * Verifica se uma URL de stream ou arquivo está banida
        */
       isBannedUrl(url) {
         if (!url) return false;
-        const clean2 = String(url).trim().toLowerCase();
-        return BANNED_PATTERNS.some((pat) => pat.test(clean2));
+        const clean = String(url).trim().toLowerCase();
+        return BANNED_PATTERNS.some((pat) => pat.test(clean));
       }
       /**
        * Verifica se um stream do Stremio ou player é de demonstração banida
@@ -3668,12 +3768,12 @@ var init_BannedContentRegistry = __esm({
               try {
                 const parsed = JSON.parse(raw);
                 if (Array.isArray(parsed)) {
-                  const clean2 = parsed.filter((it) => {
+                  const clean = parsed.filter((it) => {
                     if (typeof it === "string") return !this.isBannedKeyOrId(it) && !this.isBannedTitle(it);
                     if (it && typeof it === "object") return !this.isBanned(it);
                     return true;
                   });
-                  localStorage.setItem(k, JSON.stringify(clean2));
+                  localStorage.setItem(k, JSON.stringify(clean));
                 } else if (parsed && typeof parsed === "object") {
                   if (this.isBanned(parsed)) {
                     localStorage.removeItem(k);
@@ -4167,14 +4267,14 @@ var init_stremioClient = __esm({
         this.pendingEntries = /* @__PURE__ */ new Map();
       }
       constructor(url) {
-        let clean2 = url.trim();
-        if (clean2.startsWith("stremio://")) {
-          clean2 = clean2.replace("stremio://", "https://");
+        let clean = url.trim();
+        if (clean.startsWith("stremio://")) {
+          clean = clean.replace("stremio://", "https://");
         }
-        if (clean2.endsWith("/manifest.json")) {
-          clean2 = clean2.replace("/manifest.json", "");
+        if (clean.endsWith("/manifest.json")) {
+          clean = clean.replace("/manifest.json", "");
         }
-        this.baseUrl = clean2.replace(/\/+$/, "");
+        this.baseUrl = clean.replace(/\/+$/, "");
       }
       getBaseUrl() {
         return this.baseUrl;
@@ -4457,16 +4557,339 @@ var init_stremioClient = __esm({
   }
 });
 
+// src/core/quality/mediaQualityPolicy.ts
+function sanitizeDiagnosticString(raw, maxLen = 280) {
+  if (!raw) return "";
+  return String(raw).replace(JWT_REGEX, "[redacted-jwt]").replace(BEARER_REGEX, "Bearer [redacted]").replace(URL_REGEX, (match) => {
+    try {
+      const parsed = new URL(match);
+      return `[url:${parsed.hostname.toLowerCase()}]`;
+    } catch {
+      return "[redacted-url]";
+    }
+  }).replace(SENSITIVE_PARAM_REGEX, " [redacted]").replace(EMAIL_REGEX, "[redacted-email]").replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+function normalizeTextForQualityScan(raw) {
+  if (!raw) return "";
+  return String(raw).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\.(?:m3u8|mpd|mp4|m4v|webm|mkv|ogv|ts)(?=$|[?/\s)'"\]])/gi, " ").replace(/[_\-./\\[\](){}|,:;+!~*#]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function sanitizeUrlForQualityScan(url) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    const decodedPath = (() => {
+      try {
+        return decodeURIComponent(parsed.pathname);
+      } catch {
+        return parsed.pathname;
+      }
+    })();
+    return decodedPath.replace(/\/[a-f0-9]{20,}(?=\/|$)/gi, "/").replace(/\.(?:ts|m3u8|mp4|webm|mkv|mpd)$/i, "").slice(0, 240);
+  } catch {
+    return String(url).split("?")[0].replace(/^https?:\/\/[^/]+/i, "").replace(/\.(?:ts|m3u8|mp4|webm|mkv|mpd)$/i, "").slice(0, 240);
+  }
+}
+function extractDeclaredResolution(stream) {
+  const filename = stream.behaviorHints?.filename || "";
+  const raw = normalizeTextForQualityScan(`${stream.quality || ""} ${stream.name || ""} ${stream.title || ""} ${stream.description || ""} ${filename}`);
+  const sanitized = raw.replace(/\b(?:hd\s*cam|hd\s*ts|hd\s*tc|hq\s*cam|hq\s*ts|hq\s*tc|cinema\s*hd)\b/gi, " ");
+  if (/\b(?:2160p?|4k|uhd)\b/i.test(sanitized)) return { height: 2160, label: "4K" };
+  if (/\b(?:1080p?|full\s*hd|fhd)\b/i.test(sanitized)) return { height: 1080, label: "1080p" };
+  if (/\b720p?\b/i.test(sanitized)) return { height: 720, label: "720p" };
+  if (/\b(?:480p?|576p?)\b/i.test(sanitized)) return { height: 480, label: "480p" };
+  if (/\b(?:360p?|sd)\b/i.test(sanitized)) return { height: 360, label: "SD" };
+  if (/\bhd\b/i.test(sanitized)) return { height: 720, label: "720p" };
+  return { height: null, label: null };
+}
+function computeEffectiveResolutionHeight(videoWidth, videoHeight) {
+  const w = Number.isFinite(videoWidth) ? Math.max(0, Math.round(videoWidth)) : 0;
+  const h = Number.isFinite(videoHeight) ? Math.max(0, Math.round(videoHeight)) : 0;
+  if (w === 0 && h === 0) return { height: 0, label: null };
+  const widthEquivalentHeight = w >= 3600 ? 2160 : w >= 1800 ? 1080 : w >= 1200 ? 720 : w >= 720 ? 480 : 360;
+  const effective = Math.max(h, widthEquivalentHeight);
+  if (effective >= 2e3) return { height: 2160, label: "4K" };
+  if (effective >= 1e3) return { height: 1080, label: "1080p" };
+  if (effective >= 680) return { height: 720, label: "720p" };
+  if (effective >= 440) return { height: 480, label: "480p" };
+  return { height: Math.max(1, h), label: "SD" };
+}
+function evaluateSourceQualityEligibility(stream, context) {
+  const filename = stream.behaviorHints?.filename || "";
+  const bingeGroup = stream.behaviorHints?.bingeGroup || "";
+  const safeUrlPath = sanitizeUrlForQualityScan(stream.url);
+  const fieldParts = [
+    stream.name || "",
+    stream.title || "",
+    stream.description || "",
+    stream.quality || "",
+    filename,
+    bingeGroup,
+    safeUrlPath
+  ].filter(Boolean);
+  const rawJoined = fieldParts.join(" \xA7 ");
+  const normalizedFields = fieldParts.map((p) => normalizeTextForQualityScan(p)).filter(Boolean);
+  const normalizedAll = normalizedFields.join(" \xA7 ");
+  const normalizedNameAndQuality = [stream.name || "", stream.quality || "", filename].map((p) => normalizeTextForQualityScan(p)).filter(Boolean).join(" \xA7 ");
+  const normalizedTargetTitle = normalizeTextForQualityScan(`${context?.targetTitle || ""} ${context?.originalTitle || ""}`);
+  const targetTitleTokens = new Set(normalizedTargetTitle.split(" ").filter(Boolean));
+  const declared = extractDeclaredResolution({
+    name: stream.name,
+    title: stream.title,
+    description: stream.description,
+    quality: stream.quality,
+    behaviorHints: stream.behaviorHints
+  });
+  const observed = context?.observedWidth || context?.observedHeight ? computeEffectiveResolutionHeight(context.observedWidth || 0, context.observedHeight || 0) : { height: null, label: null };
+  const matchedSignatures = [];
+  const evidence = [];
+  let primaryCamCode;
+  for (const rule of DEFINITIVE_CAM_PATTERNS) {
+    if (rule.regex.test(normalizedAll)) {
+      matchedSignatures.push(rule.label);
+      if (!primaryCamCode) primaryCamCode = rule.code;
+    }
+  }
+  if (!primaryCamCode) {
+    for (const rule of STANDALONE_CAM_TOKEN_PATTERNS) {
+      const titleContainsToken = targetTitleTokens.has(rule.token);
+      if (rule.token === "cam") {
+        const inProviderLabel = /\bcam\b/i.test(normalizedNameAndQuality) && (!titleContainsToken || /\b(?:fenixflix|provider|stream|addon|dublado|legendado|rip|hd|sd|1080p|720p)\b/i.test(normalizedNameAndQuality));
+        const inFullText = !titleContainsToken && rule.regex.test(normalizedAll);
+        if (inProviderLabel || inFullText) {
+          matchedSignatures.push(rule.label);
+          primaryCamCode = rule.code;
+          break;
+        }
+      } else if (rule.token === "ts" || rule.token === "tc") {
+        if (!titleContainsToken && rule.regex.test(rawJoined)) {
+          const hasTagOrQualityContext = new RegExp(`(?:[\\[\\(\\|\\-\\.]|\\b(?:fenixflix|dublado|legendado|pt|br|dual|720p|1080p|480p|x264|x265|hd|hq|rip|clean|line|v\\d+)\\s+)${rule.token}\\b|\\b${rule.token}(?:\\s+(?:dublado|legendado|pt|br|dual|720p|1080p|480p|x264|x265|hd|hq|rip|clean|line|v\\d+)|[\\]\\)\\|\\-])`, "i").test(rawJoined) || new RegExp(`\\b${rule.token}\\b`, "i").test(normalizedNameAndQuality);
+          if (hasTagOrQualityContext) {
+            matchedSignatures.push(rule.label);
+            primaryCamCode = rule.code;
+            break;
+          }
+        }
+      } else if (!titleContainsToken && rule.regex.test(normalizedAll)) {
+        matchedSignatures.push(rule.label);
+        primaryCamCode = rule.code;
+        break;
+      }
+    }
+  }
+  if (!primaryCamCode && /\b(?:md|ld)\b/i.test(normalizedAll) && /\b(?:x264|x265|dub|dublado|rip|720p|1080p|cam|ts|tc|cinema)\b/i.test(normalizedAll)) {
+    matchedSignatures.push("mic_or_line_dub_tag");
+    primaryCamCode = "THEATER_MIC_AUDIO";
+  }
+  if (primaryCamCode) {
+    return {
+      eligible: false,
+      isProhibitedCam: true,
+      isEmbeddedAd: false,
+      isTrailerOrSample: false,
+      sourceOrigin: "prohibited_cam",
+      qualityConfidence: "REJECTED",
+      releaseTier: "cam_blocked",
+      declaredResolutionHeight: declared.height,
+      declaredQualityLabel: declared.label,
+      observedResolutionHeight: observed.height || null,
+      rejectionCode: primaryCamCode,
+      reason: `Rejeitado: grava\xE7\xE3o de sala de cinema / fonte proibida detectada (${matchedSignatures[0]})`,
+      matchedSignatures,
+      evidence: ["prohibited_cam_signature", ...matchedSignatures]
+    };
+  }
+  for (const adRule of EMBEDDED_AD_PATTERNS) {
+    if (adRule.regex.test(rawJoined) || adRule.regex.test(normalizedAll)) {
+      return {
+        eligible: false,
+        isProhibitedCam: false,
+        isEmbeddedAd: true,
+        isTrailerOrSample: false,
+        sourceOrigin: "prohibited_cam",
+        qualityConfidence: "REJECTED",
+        releaseTier: "cam_blocked",
+        declaredResolutionHeight: declared.height,
+        declaredQualityLabel: declared.label,
+        observedResolutionHeight: observed.height || null,
+        rejectionCode: "EMBEDDED_BETTING_AD",
+        reason: `Rejeitado: assinatura de propaganda/apostas embutida (${adRule.label})`,
+        matchedSignatures: [adRule.label],
+        evidence: ["embedded_betting_ad", adRule.label]
+      };
+    }
+  }
+  const isTrailerText = TRAILER_SAMPLE_REGEX.test(normalizedAll) && !/\btrailer\b/i.test(normalizedTargetTitle);
+  const isShortSampleDuration = context?.mediaType === "movie" && typeof stream.duration === "number" && stream.duration > 0 && stream.duration < 300;
+  if (isTrailerText || isShortSampleDuration) {
+    return {
+      eligible: false,
+      isProhibitedCam: false,
+      isEmbeddedAd: false,
+      isTrailerOrSample: true,
+      sourceOrigin: "unverified",
+      qualityConfidence: "REJECTED",
+      releaseTier: "cam_blocked",
+      declaredResolutionHeight: declared.height,
+      declaredQualityLabel: declared.label,
+      observedResolutionHeight: observed.height || null,
+      rejectionCode: "TRAILER_OR_SAMPLE",
+      reason: isShortSampleDuration ? `Rejeitado: dura\xE7\xE3o de amostra/trailer (${stream.duration}s)` : "Rejeitado: fonte identificada como trailer/teaser/amostra promocional",
+      matchedSignatures: [isShortSampleDuration ? "short_duration_sample" : "trailer_keyword"],
+      evidence: ["trailer_or_sample"]
+    };
+  }
+  if (context?.theatricalStatus === "UPCOMING") {
+    return {
+      eligible: false,
+      isProhibitedCam: true,
+      isEmbeddedAd: false,
+      isTrailerOrSample: false,
+      sourceOrigin: "prohibited_cam",
+      qualityConfidence: "REJECTED",
+      releaseTier: "cam_blocked",
+      declaredResolutionHeight: declared.height,
+      declaredQualityLabel: declared.label,
+      observedResolutionHeight: observed.height || null,
+      rejectionCode: "UNRELEASED_MEDIA",
+      reason: "Rejeitado: obra ainda n\xE3o lan\xE7ada oficialmente",
+      matchedSignatures: ["unreleased_media"],
+      evidence: ["theatrical_status_upcoming"]
+    };
+  }
+  const hasExplicitDigitalTag = DIGITAL_SOURCE_MARKERS_REGEX.test(normalizedAll);
+  const isVerifiedInternalProvider = Boolean(
+    stream.providerId && /^(?:zapitv-(?:verified|archive-org|wikimedia-commons|cinema-aberto|open-culture|blender-open|public-domain)|stremio-public-domain-web)$/i.test(stream.providerId)
+  );
+  const hasObservedHd = Boolean(observed.height && observed.height >= 720);
+  if (hasExplicitDigitalTag) evidence.push("explicit_digital_release_tag");
+  if (isVerifiedInternalProvider) evidence.push("verified_open_provider");
+  if (context?.hasConfirmedDigitalEvidence || hasObservedHd) evidence.push("observed_digital_playback");
+  if (declared.label) evidence.push(`declared_${declared.label.toLowerCase()}`);
+  const isInTheatersWithoutDigital = context?.mediaType === "movie" && context?.theatricalStatus === "IN_THEATERS" && !context?.hasConfirmedDigitalEvidence && !isVerifiedInternalProvider;
+  if (isInTheatersWithoutDigital && !hasExplicitDigitalTag) {
+    return {
+      eligible: false,
+      isProhibitedCam: false,
+      isEmbeddedAd: false,
+      isTrailerOrSample: false,
+      sourceOrigin: "suspect_theatrical",
+      qualityConfidence: "UNVERIFIED",
+      releaseTier: "cam_suspect",
+      declaredResolutionHeight: declared.height,
+      declaredQualityLabel: declared.label,
+      observedResolutionHeight: observed.height || null,
+      rejectionCode: "IN_THEATERS_UNVERIFIED_SOURCE",
+      reason: "Rejeitado preventivamente: filme em exibi\xE7\xE3o exclusiva nos cinemas sem evid\xEAncia de release digital oficial",
+      matchedSignatures: ["in_theaters_unverified"],
+      evidence: ["in_theaters_no_digital_proof", ...evidence]
+    };
+  }
+  let sourceOrigin = "unverified";
+  let qualityConfidence = "UNVERIFIED";
+  if (context?.hasConfirmedDigitalEvidence || isVerifiedInternalProvider || hasObservedHd) {
+    sourceOrigin = "verified_digital";
+    qualityConfidence = hasObservedHd ? "OBSERVED" : "VERIFIED";
+  } else if (hasExplicitDigitalTag || context?.theatricalStatus === "DIGITAL_RELEASED" || context?.theatricalStatus === "POST_THEATRICAL" || context?.theatricalStatus === "NOT_APPLICABLE") {
+    sourceOrigin = hasExplicitDigitalTag ? "declared_digital" : "unverified";
+    qualityConfidence = hasExplicitDigitalTag ? "DECLARED" : declared.height ? "DECLARED" : "UNVERIFIED";
+  } else if (declared.height) {
+    sourceOrigin = "unverified";
+    qualityConfidence = "DECLARED";
+  }
+  const effectiveHeight = observed.height || declared.height || 0;
+  let releaseTier = "unverified";
+  if (effectiveHeight >= 2e3) releaseTier = "uhd_digital";
+  else if (effectiveHeight >= 1e3) releaseTier = "fhd_digital";
+  else if (effectiveHeight >= 680) releaseTier = "hd_digital";
+  else if (effectiveHeight > 0) releaseTier = "sd_digital";
+  return {
+    eligible: true,
+    isProhibitedCam: false,
+    isEmbeddedAd: false,
+    isTrailerOrSample: false,
+    sourceOrigin,
+    qualityConfidence,
+    releaseTier,
+    declaredResolutionHeight: declared.height,
+    declaredQualityLabel: declared.label,
+    observedResolutionHeight: observed.height || null,
+    matchedSignatures: [],
+    evidence
+  };
+}
+function getReleaseTierRank(tier) {
+  switch (tier) {
+    case "uhd_digital":
+      return 5;
+    case "fhd_digital":
+      return 4;
+    case "hd_digital":
+      return 3;
+    case "sd_digital":
+      return 2;
+    case "unverified":
+      return 1;
+    case "cam_suspect":
+      return -1;
+    case "cam_blocked":
+      return -2;
+  }
+}
+var SENSITIVE_PARAM_REGEX, URL_REGEX, EMAIL_REGEX, BEARER_REGEX, JWT_REGEX, DEFINITIVE_CAM_PATTERNS, STANDALONE_CAM_TOKEN_PATTERNS, EMBEDDED_AD_PATTERNS, TRAILER_SAMPLE_REGEX, DIGITAL_SOURCE_MARKERS_REGEX;
+var init_mediaQualityPolicy = __esm({
+  "src/core/quality/mediaQualityPolicy.ts"() {
+    SENSITIVE_PARAM_REGEX = /(?:^|[?&;\s])(?:token|sig|signature|auth|authorization|key|apikey|api_key|cookie|session|jwt|expires|exp|hmac|secret|pass|password|bearer|email|mail|user|uid)=[^\s&;'"|]*/gi;
+    URL_REGEX = /https?:\/\/[^\s"'<>|]+/gi;
+    EMAIL_REGEX = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
+    BEARER_REGEX = /\bBearer\s+[a-z0-9._~+/=-]+/gi;
+    JWT_REGEX = /\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}\b/g;
+    DEFINITIVE_CAM_PATTERNS = [
+      { code: "CAM_RECORDING", label: "hdcam", regex: /\b(?:hd\s*cam|hq\s*cam|hc\s*cam|new\s*cam|super\s*cam|pro\s*cam|cam\s*rip|camrip|cam\s*\d{3,4}p|\d{3,4}p\s*cam|cinema\s*rip|cine\s*rip|theater\s*rip|theatre\s*rip|cinemax\s*cam|c1nem4|hive\s*cm8)\b/i },
+      { code: "CAM_RECORDING", label: "cam_provider_or_lang", regex: /\b(?:fenixflix\s*cam|cam\s*(?:dublado|dublada|legendado|latino|pt\s*br|portugues|brasil|nacional|dual|multi|hd|fhd|full\s*hd|uhd|4k|x264|x265|h264|h265|hevc|avc|aac|mp4|mkv|rip|v\d+|clean|hq|hd)|(?:dublado|legendado|latino|pt\s*br)\s*cam)\b/i },
+      { code: "CAM_RECORDING", label: "cinema_recording_phrase", regex: /\b(?:gravado\s*(?:no|em|na)?\s*(?:cinema|sala)|gravacao\s*(?:de\s*)?cinema|filme\s*de\s*cinema|qualidade\s*(?:de\s*)?cinema|cinema\s*hd|grabado\s*en\s*cine|calidad\s*cine|cam\s*recording|recorded\s*in\s*(?:a\s*)?(?:cinema|theater|theatre))\b/i },
+      { code: "TELESYNC_TELECINE", label: "telesync", regex: /\b(?:tele\s*sync|telesync|hd\s*ts|hdts|hq\s*ts|hqts|ts\s*rip|tsrip|ts\s*\d{3,4}p|\d{3,4}p\s*ts|ts\s*(?:dublado|dublada|legendado|latino|pt\s*br|dual|x264|x265|line|clean|hq|hd|rip|v\d+)|(?:dublado|legendado|clean|line)\s*ts)\b/i },
+      { code: "TELESYNC_TELECINE", label: "telecine", regex: /\b(?:tele\s*cine|telecine|hd\s*tc|hdtc|hq\s*tc|hqtc|tc\s*rip|tcrip|tc\s*\d{3,4}p|\d{3,4}p\s*tc|tc\s*(?:dublado|legendado|latino|pt\s*br|x264|x265|line|clean|rip|v\d+))\b/i },
+      { code: "SCREENER_WORKPRINT", label: "screener_workprint_predvd", regex: /\b(?:dvd\s*scr|dvdscr|bd\s*scr|bdscr|web\s*scr|webscr|screener|work\s*print|workprint|pre\s*dvd|predvd|pdvd|r5\s*(?:rip|line|dub|x264|x265|dvd)|r6\s*(?:rip|line|dub)|korsub|hc\s*hdrip|hc\s*webrip|hardcoded\s*korean)\b/i },
+      { code: "THEATER_MIC_AUDIO", label: "mic_or_line_audio", regex: /\b(?:mic\s*audio|audio\s*mic|direct\s*mic|mic\s*dub|mic\s*dubbed|line\s*audio|audio\s*line|line\s*in\s*audio|line\s*dub|audio\s*de\s*cinema|som\s*de\s*cinema|gravado\s*em\s*sala|microfone\s*(?:de\s*)?cinema)\b/i }
+    ];
+    STANDALONE_CAM_TOKEN_PATTERNS = [
+      { code: "CAM_RECORDING", label: "standalone_cam", token: "cam", regex: /\bcam\b/i },
+      { code: "TELESYNC_TELECINE", label: "standalone_ts_tag", token: "ts", regex: /(?:^|[\s[\](_-])ts(?:$|[\s[\])_-])/i },
+      { code: "TELESYNC_TELECINE", label: "standalone_tc_tag", token: "tc", regex: /(?:^|[\s[\](_-])tc(?:$|[\s[\])_-])/i },
+      { code: "SCREENER_WORKPRINT", label: "standalone_scr_tag", token: "scr", regex: /\bscr\b/i }
+    ];
+    EMBEDDED_AD_PATTERNS = [
+      { label: "1xbet", regex: /\b(?:1x\s*bet|onexbet|1x\s*slot|1xbet)\b|1хбет/i },
+      { label: "betting_brands", regex: /\b(?:1win|pin\s*up\s*bet|pinup\s*casino|betwinner|22bet|megapari|bc\s*game|stake\s*casino|betnacional|7games|bet365|betano|blaze\s*apostas|sportingbet|pixbet|betfair|betway|parimatch|melbet|linebet|mostbet|novibet|estrelabet|esportes\s*da\s*sorte|esportesdasorte|superbet|vaidebet|vai\s*de\s*bet|f12\s*bet|telebet)\b/i },
+      { label: "betting_release_tags", regex: /\b(?:casino\s*rip|bet\s*rip|casa\s*de\s*aposta|casas\s*de\s*apostas|apostas\s*online|aposte\s*ja|aposte\s*agora|fortune\s*tiger|tigrinho|codigo\s*promocional|cupom\s*de\s*aposta|bonus\s*de\s*boas\s*vindas|deposite\s*e\s*ganhe|promocode)\b/i }
+    ];
+    TRAILER_SAMPLE_REGEX = /\b(?:official\s*trailer|teaser\s*trailer|trailer\s*\d*|teaser|preview\s*clip|promo\s*video|behind\s*the\s*scenes|making\s*of|sample\s*clip)\b/i;
+    DIGITAL_SOURCE_MARKERS_REGEX = /\b(?:web\s*dl|webdl|web\s*rip|webrip|blu\s*ray|bluray|bd\s*rip|bdrip|br\s*rip|brrip|remux|uhd\s*blu\s*ray|hd\s*rip|hdrip|dvd\s*rip|dvdrip|amazon|amzn|netflix|nf\s*web|dsnp|disney\s*plus|atvp|apple\s*tv|hmax|max\s*web|itunes|movies\s*anywhere|hdtv|pdtv)\b/i;
+  }
+});
+
 // src/core/security/videoAdBlocker.ts
 var BETTING_KEYWORDS, BETTING_RELEASE_TAGS, VideoAdBlockerService, videoAdBlocker;
 var init_videoAdBlocker = __esm({
   "src/core/security/videoAdBlocker.ts"() {
+    init_mediaQualityPolicy();
     BETTING_KEYWORDS = [
       "1xbet",
       "1x-bet",
       "1x_bet",
       "1x bet",
       "onexbet",
+      "1xslot",
+      "1win",
+      "pinup",
+      "pin-up",
+      "betwinner",
+      "22bet",
+      "megapari",
+      "bc.game",
+      "stake casino",
+      "betnacional",
+      "7games",
       "bet365",
       "betano",
       "blaze",
@@ -4578,10 +5001,15 @@ var init_videoAdBlocker = __esm({
         });
       }
       /**
-       * Avalia os metadados do stream (título, release, provedor, URL) em busca de marcas de apostas ou tags de publicidade.
+       * Avalia os metadados do stream (título, release, provedor, filename, URL) em busca de marcas de apostas ou tags de publicidade.
        */
       hasBettingMetadata(stream) {
-        const combined = `${stream.name || ""} ${stream.title || ""} ${stream.description || ""} ${stream.url || ""}`.toLowerCase();
+        const filename = stream.behaviorHints?.filename || "";
+        const combined = `${stream.name || ""} ${stream.title || ""} ${stream.description || ""} ${filename} ${stream.url || ""}`.toLowerCase();
+        const policyEval = evaluateSourceQualityEligibility(stream);
+        if (policyEval.isEmbeddedAd) {
+          return { hasAd: true, term: policyEval.matchedSignatures[0] || "embedded_betting_ad" };
+        }
         for (const tagRegex of BETTING_RELEASE_TAGS) {
           if (tagRegex.test(combined)) {
             return { hasAd: true, term: tagRegex.source };
@@ -5172,11 +5600,19 @@ var init_mediaLoadingTracker = __esm({
 });
 
 // src/core/security/streamQuarantineService.ts
-var STORAGE_QUARANTINE_KEY, KNOWN_MALICIOUS_HASHES, ADULT_ACTORS_AND_TERMS, StreamQuarantineService, streamQuarantineService;
+function sanitizeQuarantineUrlForStorage(identifier, type) {
+  const clean = String(identifier || "").trim().toLowerCase();
+  if (type === "url" && /^https?:\/\//i.test(clean) && clean.includes("?")) {
+    return clean.split("?")[0];
+  }
+  return clean;
+}
+var STORAGE_QUARANTINE_KEY, TECHNICAL_URL_QUARANTINE_TTL_MS, KNOWN_MALICIOUS_HASHES, ADULT_ACTORS_AND_TERMS, StreamQuarantineService, streamQuarantineService;
 var init_streamQuarantineService = __esm({
   "src/core/security/streamQuarantineService.ts"() {
     init_mediaLoadingTracker();
     STORAGE_QUARANTINE_KEY = "zapitv_stream_quarantine_v1";
+    TECHNICAL_URL_QUARANTINE_TTL_MS = 6 * 60 * 60 * 1e3;
     KNOWN_MALICIOUS_HASHES = [
       // Casos Hope: O Primeiro Impacto (Mia Khalifa porn / trotes falsos indexados como supostos WEB-DL)
       { hash: "812efbe7d0a75fb31bf9426db566f299d10b3474", reason: "Trote adulto / Mia Khalifa disfar\xE7ado de grava\xE7\xE3o de cinema" },
@@ -5252,10 +5688,17 @@ var init_streamQuarantineService = __esm({
           if (data) {
             const list = JSON.parse(data);
             if (Array.isArray(list)) {
+              const now = Date.now();
               list.forEach((item) => {
-                if (item && item.id) {
-                  this.quarantinedMap.set(item.id.toLowerCase(), item);
+                if (!item || !item.id) return;
+                if (item.type === "url") {
+                  const qTime = Date.parse(item.quarantinedAt || "");
+                  if (!Number.isNaN(qTime) && now - qTime > TECHNICAL_URL_QUARANTINE_TTL_MS) {
+                    return;
+                  }
                 }
+                const safeId = sanitizeQuarantineUrlForStorage(item.id, item.type);
+                this.quarantinedMap.set(safeId, { ...item, id: safeId });
               });
             }
           }
@@ -5266,7 +5709,17 @@ var init_streamQuarantineService = __esm({
       saveToStorage() {
         if (typeof window === "undefined" || !window.localStorage) return;
         try {
-          const list = Array.from(this.quarantinedMap.values());
+          const now = Date.now();
+          const list = Array.from(this.quarantinedMap.values()).filter((item) => {
+            if (item.type === "url") {
+              const qTime = Date.parse(item.quarantinedAt || "");
+              if (!Number.isNaN(qTime) && now - qTime > TECHNICAL_URL_QUARANTINE_TTL_MS) return false;
+            }
+            return true;
+          }).map((item) => ({
+            ...item,
+            id: sanitizeQuarantineUrlForStorage(item.id, item.type)
+          })).slice(-200);
           localStorage.setItem(STORAGE_QUARANTINE_KEY, JSON.stringify(list));
         } catch (e) {
           console.warn("[StreamQuarantine] Erro ao salvar quarentena no storage:", e);
@@ -5277,11 +5730,11 @@ var init_streamQuarantineService = __esm({
        */
       quarantine(identifier, reason, type = "url", targetTitle, sourceProvider) {
         if (!identifier) return;
-        const cleanId = identifier.trim().toLowerCase();
+        const cleanId = sanitizeQuarantineUrlForStorage(identifier, type);
         const item = {
           id: cleanId,
           type,
-          reason,
+          reason: sanitizePlaybackReason(reason) || reason,
           targetTitle,
           sourceProvider,
           quarantinedAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -5458,7 +5911,7 @@ var init_streamValidator = __esm({
     init_streamQuarantineService();
     init_LruCache();
     init_validationTargetUrl();
-    init_theatricalFilterService();
+    init_mediaQualityPolicy();
     KNOWN_PARKED_DOMAINS = [
       "superflixapi.top",
       "parklogic.com",
@@ -5750,18 +6203,26 @@ var init_streamValidator = __esm({
             data.valid = false;
             data.isParked = true;
           }
-          this.cache.set(url, { result: data, timestamp: Date.now() });
+          const isServerSideProvisionalBlock = !data.valid && !data.isParked && !data.requiresEngine && (data.status === 403 || data.status === 405 || data.status === 429 || typeof data.status === "number" && data.status >= 500);
+          if (isServerSideProvisionalBlock) {
+            return {
+              ...data,
+              valid: true,
+              reason: `Sonda de servidor inconclusiva (HTTP ${data.status}); valida\xE7\xE3o delegada ao player do navegador`
+            };
+          }
+          if (data.valid || data.isParked || data.requiresEngine) {
+            this.cache.set(url, { result: data, timestamp: Date.now() });
+          }
           return data;
         } catch (err) {
           const isMediaExtension = url.includes(".m3u8") || url.includes(".mp4") || url.includes(".webm") || url.includes(".mpd");
-          const result = {
+          return {
             valid: isMediaExtension,
             url,
             reason: `Verifica\xE7\xE3o leve em segundo plano pendente (${err.message})`,
             latencyMs: Date.now() - start
           };
-          this.cache.set(url, { result, timestamp: Date.now() });
-          return result;
         }
       }
       /**
@@ -6085,7 +6546,12 @@ var init_streamValidator = __esm({
           if (!s.url && !s.infoHash) return false;
           if (s.url && this.isUrlBlacklisted(s.url)) return false;
           if (s.url && videoAdBlocker.isStreamBlocked(s.url)) return false;
-          if (theatricalFilterService.isCamRecording(`${s.name || ""} ${s.title || ""}`)) return false;
+          const qualityCheck = evaluateSourceQualityEligibility(s, {
+            targetTitle,
+            originalTitle,
+            mediaType: episodeParams ? "series" : "movie"
+          });
+          if (!qualityCheck.eligible) return false;
           return this.isStreamMatchingTargetTitle(s, targetTitle, originalTitle, alternateTitles, episodeParams);
         });
       }
@@ -6865,8 +7331,8 @@ function getLanguageInfo(langCode) {
 }
 function extractReleaseTag(raw) {
   if (raw.releaseGroup && typeof raw.releaseGroup === "string" && raw.releaseGroup.trim()) {
-    const clean2 = raw.releaseGroup.trim().replace(/^\[|\]$/g, "");
-    if (clean2.length >= 2 && clean2.length <= 25) return clean2;
+    const clean = raw.releaseGroup.trim().replace(/^\[|\]$/g, "");
+    if (clean.length >= 2 && clean.length <= 25) return clean;
   }
   const str = raw.movieReleaseName || raw.subtitleFileName || "";
   if (typeof str === "string") {
@@ -7597,11 +8063,350 @@ var init_subtitleService = __esm({
   }
 });
 
+// src/core/providers/sourceIdentity.ts
+function fnv1a64Hex(input) {
+  let h1 = 2166136261;
+  let h2 = 2654435769;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= c + i & 255;
+    h2 = Math.imul(h2, 16777619);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+function cleanSourceRefSegment(value, maxLen = 105) {
+  return String(value || "").replace(/\|/g, " ").replace(/https?:\/\/\S+/gi, "").replace(/(?:token|key|auth|signature|expires|cookie|session|jwt|bearer)\s*[:=]\s*\S+/gi, "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+function normalizeMediaFormatToken(stream) {
+  const raw = String(stream.sourceType || "").trim().toLowerCase();
+  if (raw === "hls" || raw === "m3u8") return "hls";
+  if (raw === "dash" || raw === "mpd") return "dash";
+  if (raw === "webm") return "webm";
+  if (raw === "mkv") return "mkv";
+  if (raw === "mp4" || raw === "direct") return "mp4";
+  const urlNoQuery = String(stream.url || "").split("?")[0].toLowerCase();
+  if (urlNoQuery.includes(".m3u8")) return "hls";
+  if (urlNoQuery.includes(".mpd")) return "dash";
+  if (urlNoQuery.endsWith(".webm")) return "webm";
+  if (urlNoQuery.endsWith(".mkv")) return "mkv";
+  if (urlNoQuery.endsWith(".mp4") || urlNoQuery.endsWith(".m4v")) return "mp4";
+  return "mp4";
+}
+function extractNonSecretUrlIdentityBasis(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    const rawSegments = u.pathname.split("/").filter(Boolean);
+    const normalizedSegments = rawSegments.map((seg, idx) => {
+      const prev = idx > 0 ? rawSegments[idx - 1].toLowerCase() : "";
+      if (/^hf_[a-z0-9_-]{18,}$/i.test(seg) || /^eyJ[a-zA-Z0-9_-]{12,}\.[a-zA-Z0-9_-]{12,}/.test(seg) || prev === "r" && seg.length >= 36 && /^[a-z0-9_-]+$/i.test(seg) || seg.length >= 64) {
+        return "<ephemeral>";
+      }
+      return seg.toLowerCase();
+    });
+    const idParams = [];
+    const sortedParams = Array.from(u.searchParams.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [k, v] of sortedParams) {
+      const lk = k.toLowerCase();
+      if (VOLATILE_OR_SECRET_QUERY_KEYS.has(lk)) continue;
+      if (ALLOWED_IDENTITY_QUERY_KEYS.has(lk) && v.length > 0 && v.length <= 80 && !/https?:\/\//i.test(v)) {
+        idParams.push(`${lk}=${v.toLowerCase()}`);
+      }
+    }
+    const pathPart = normalizedSegments.join("/");
+    return idParams.length > 0 ? `${host}/${pathPart}?${idParams.join("&")}` : `${host}/${pathPart}`;
+  } catch {
+    return "";
+  }
+}
+function buildSafeSourceRef(stream) {
+  const format = normalizeMediaFormatToken(stream);
+  const qualityEval = evaluateSourceQualityEligibility(stream);
+  const qualityToken = cleanSourceRefSegment(
+    qualityEval.declaredQualityLabel || stream.quality || qualityEval.releaseTier,
+    32
+  );
+  return [
+    cleanSourceRefSegment(stream.name),
+    cleanSourceRefSegment(stream.title),
+    cleanSourceRefSegment(format, 24),
+    qualityToken
+  ].join("|");
+}
+function buildStableSourceIdentity(stream, context) {
+  const providerId = cleanSourceRefSegment(stream.providerId || "unknown", 64) || "unknown";
+  const format = normalizeMediaFormatToken(stream);
+  const qualityEval = evaluateSourceQualityEligibility(stream, context);
+  const sourceRef = buildSafeSourceRef(stream);
+  const bingeGroup = cleanSourceRefSegment(stream.behaviorHints?.bingeGroup, 80);
+  const filename = cleanSourceRefSegment(stream.behaviorHints?.filename, 120);
+  const urlBasis = extractNonSecretUrlIdentityBasis(stream.url);
+  const torrentBasis = stream.infoHash ? `ih:${String(stream.infoHash).toLowerCase().slice(0, 40)}:${Number(stream.fileIdx || 0)}` : "";
+  const fileBasis = [
+    providerId,
+    torrentBasis || urlBasis || "no-url",
+    bingeGroup,
+    filename,
+    format,
+    qualityEval.releaseTier
+  ].join("::");
+  const providerFileId = `pf_${fnv1a64Hex(fileBasis)}`;
+  const fullBasis = `${fileBasis}::${sourceRef}`;
+  const sourceFingerprint = `fpv2_${fnv1a64Hex(fullBasis)}`;
+  return {
+    providerId,
+    sourceRef,
+    sourceFingerprint,
+    providerFileId,
+    format,
+    releaseTier: qualityEval.releaseTier,
+    declaredQuality: qualityEval.declaredQualityLabel,
+    sourceOrigin: qualityEval.sourceOrigin,
+    qualityConfidence: qualityEval.qualityConfidence,
+    eligible: qualityEval.eligible
+  };
+}
+var CONTINUITY_STORAGE_KEY, CONTINUITY_MAX_RECORDS, CONTINUITY_TTL_MS, VOLATILE_OR_SECRET_QUERY_KEYS, ALLOWED_IDENTITY_QUERY_KEYS, SourceContinuityStore, sourceContinuityStore;
+var init_sourceIdentity = __esm({
+  "src/core/providers/sourceIdentity.ts"() {
+    init_mediaQualityPolicy();
+    CONTINUITY_STORAGE_KEY = "zapitv_confirmed_media_versions_v1";
+    CONTINUITY_MAX_RECORDS = 200;
+    CONTINUITY_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+    VOLATILE_OR_SECRET_QUERY_KEYS = /* @__PURE__ */ new Set([
+      "token",
+      "sig",
+      "signature",
+      "auth",
+      "authorization",
+      "key",
+      "apikey",
+      "api_key",
+      "cookie",
+      "session",
+      "jwt",
+      "expires",
+      "exp",
+      "expire",
+      "hmac",
+      "secret",
+      "pass",
+      "password",
+      "bearer",
+      "nonce",
+      "ts",
+      "t",
+      "timestamp",
+      "hash",
+      "sign",
+      "hdnts",
+      "policy",
+      "key-pair-id",
+      "md5",
+      "st",
+      "e",
+      "ip",
+      "uid",
+      "user",
+      "email",
+      "mail",
+      "x-amz-signature",
+      "x-amz-credential",
+      "x-amz-date",
+      "x-amz-expires",
+      "x-amz-security-token",
+      "x-goog-signature",
+      "x-goog-credential",
+      "x-goog-date",
+      "x-goog-expires",
+      "x-goog-algorithm"
+    ]);
+    ALLOWED_IDENTITY_QUERY_KEYS = /* @__PURE__ */ new Set([
+      "id",
+      "file",
+      "fid",
+      "v",
+      "video",
+      "vid",
+      "media",
+      "mid",
+      "cid",
+      "stream",
+      "sid",
+      "quality",
+      "q",
+      "res",
+      "server",
+      "srv",
+      "track",
+      "lang",
+      "audio",
+      "s",
+      "season",
+      "ep",
+      "episode",
+      "part",
+      "edition"
+    ]);
+    SourceContinuityStore = class {
+      constructor() {
+        this.records = /* @__PURE__ */ new Map();
+        this.loaded = false;
+      }
+      buildKey(identity) {
+        const scope = cleanSourceRefSegment(identity.profileScope || "default", 48) || "default";
+        const cid = cleanSourceRefSegment(identity.canonicalId, 120);
+        return `${scope}::${identity.mediaType}::${cid}::s${identity.season}::e${identity.episode}`;
+      }
+      ensureLoaded() {
+        if (this.loaded) return;
+        this.loaded = true;
+        if (typeof window === "undefined" || !window.localStorage) return;
+        try {
+          const raw = window.localStorage.getItem(CONTINUITY_STORAGE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return;
+          const now = Date.now();
+          for (const item of parsed) {
+            if (!item || typeof item.scopeKey !== "string" || typeof item.sourceRef !== "string") continue;
+            if (now >= Number(item.expiresAt || 0)) continue;
+            const joined = `${item.sourceRef} ${item.sourceFingerprint || ""} ${item.providerFileId || ""}`;
+            if (/https?:\/\/|token=|sig=|cookie=|bearer\s|@/i.test(joined)) continue;
+            if (item.releaseTier === "cam_blocked" || item.releaseTier === "cam_suspect") continue;
+            const recheck = evaluateSourceQualityEligibility({
+              name: item.sourceRef.split("|")[0],
+              title: item.sourceRef.split("|")[1],
+              quality: item.sourceRef.split("|")[3],
+              providerId: item.providerId
+            });
+            if (!recheck.eligible) continue;
+            this.records.set(item.scopeKey, item);
+          }
+        } catch {
+        }
+      }
+      persist() {
+        if (typeof window === "undefined" || !window.localStorage) return;
+        try {
+          const now = Date.now();
+          const valid = Array.from(this.records.values()).filter((r) => r.expiresAt > now && r.releaseTier !== "cam_blocked" && r.releaseTier !== "cam_suspect").sort((a, b) => b.lastConfirmedAt - a.lastConfirmedAt).slice(0, CONTINUITY_MAX_RECORDS);
+          this.records.clear();
+          for (const r of valid) this.records.set(r.scopeKey, r);
+          window.localStorage.setItem(CONTINUITY_STORAGE_KEY, JSON.stringify(valid));
+        } catch {
+        }
+      }
+      getConfirmedVersion(identity, now = Date.now()) {
+        this.ensureLoaded();
+        const key = this.buildKey(identity);
+        const rec = this.records.get(key);
+        if (!rec) return null;
+        if (now >= rec.expiresAt) {
+          this.records.delete(key);
+          return null;
+        }
+        if (rec.releaseTier === "cam_blocked" || rec.releaseTier === "cam_suspect") {
+          this.records.delete(key);
+          return null;
+        }
+        const recheck = evaluateSourceQualityEligibility({
+          name: rec.sourceRef.split("|")[0],
+          title: rec.sourceRef.split("|")[1],
+          quality: rec.sourceRef.split("|")[3],
+          providerId: rec.providerId
+        });
+        if (!recheck.eligible) {
+          this.records.delete(key);
+          this.persist();
+          return null;
+        }
+        return rec;
+      }
+      recordConfirmedVersion(identity, stream, observed, now = Date.now()) {
+        this.ensureLoaded();
+        const desc4 = buildStableSourceIdentity(stream, {
+          targetTitle: observed.targetTitle,
+          originalTitle: observed.originalTitle,
+          mediaType: identity.mediaType
+        });
+        if (!desc4.eligible || desc4.releaseTier === "cam_blocked" || desc4.releaseTier === "cam_suspect") {
+          return null;
+        }
+        const scopeKey = this.buildKey(identity);
+        const existing = this.records.get(scopeKey);
+        const sameVersion = Boolean(existing && existing.sourceFingerprint === desc4.sourceFingerprint);
+        const sanitizedTracks = Array.isArray(observed.observedAudioTracks) ? observed.observedAudioTracks.map((t) => sanitizeDiagnosticString(t, 40)).filter(Boolean).slice(0, 8) : void 0;
+        const effectiveHeight = observed.observedHeight && observed.observedHeight > 0 ? Math.round(observed.observedHeight) : existing?.observedHeight;
+        let releaseTier = desc4.releaseTier;
+        if (effectiveHeight && effectiveHeight >= 2e3) releaseTier = "uhd_digital";
+        else if (effectiveHeight && effectiveHeight >= 1e3) releaseTier = "fhd_digital";
+        else if (effectiveHeight && effectiveHeight >= 680) releaseTier = "hd_digital";
+        const record = {
+          scopeKey,
+          canonicalId: identity.canonicalId,
+          mediaType: identity.mediaType,
+          season: identity.season,
+          episode: identity.episode,
+          providerId: desc4.providerId,
+          sourceRef: desc4.sourceRef,
+          sourceFingerprint: desc4.sourceFingerprint,
+          providerFileId: desc4.providerFileId,
+          format: desc4.format,
+          releaseTier,
+          sourceOrigin: effectiveHeight && effectiveHeight >= 720 ? "verified_digital" : desc4.sourceOrigin,
+          qualityConfidence: effectiveHeight && effectiveHeight >= 480 ? "OBSERVED" : desc4.qualityConfidence,
+          observedWidth: observed.observedWidth && observed.observedWidth > 0 ? Math.round(observed.observedWidth) : existing?.observedWidth,
+          observedHeight: effectiveHeight,
+          observedDurationSec: observed.observedDurationSec && observed.observedDurationSec > 0 ? Math.round(observed.observedDurationSec) : existing?.observedDurationSec,
+          observedVideoCodec: observed.observedVideoCodec ? sanitizeDiagnosticString(observed.observedVideoCodec, 24) : existing?.observedVideoCodec,
+          observedAudioCodec: observed.observedAudioCodec ? sanitizeDiagnosticString(observed.observedAudioCodec, 24) : existing?.observedAudioCodec,
+          observedAudioLanguage: observed.observedAudioLanguage ? sanitizeDiagnosticString(observed.observedAudioLanguage, 16) : existing?.observedAudioLanguage,
+          observedAudioTracks: sanitizedTracks || existing?.observedAudioTracks,
+          deviceProfileKey: observed.deviceProfileKey ? sanitizeDiagnosticString(observed.deviceProfileKey, 64) : existing?.deviceProfileKey,
+          confirmedPlaybacks: sameVersion ? existing.confirmedPlaybacks + 1 : 1,
+          lastConfirmedAt: now,
+          expiresAt: now + CONTINUITY_TTL_MS
+        };
+        this.records.set(scopeKey, record);
+        this.persist();
+        return record;
+      }
+      clearForWork(canonicalId) {
+        this.ensureLoaded();
+        const cleanId = cleanSourceRefSegment(canonicalId, 120);
+        for (const [k, rec] of this.records.entries()) {
+          if (rec.canonicalId === canonicalId || k.includes(cleanId)) {
+            this.records.delete(k);
+          }
+        }
+        this.persist();
+      }
+      clearAllForTest() {
+        this.records.clear();
+        this.loaded = true;
+        if (typeof window !== "undefined" && window.localStorage) {
+          try {
+            window.localStorage.removeItem(CONTINUITY_STORAGE_KEY);
+          } catch {
+          }
+        }
+      }
+    };
+    sourceContinuityStore = new SourceContinuityStore();
+  }
+});
+
 // src/core/providers/mediaSourceValidationService.ts
 var STORAGE_VALIDATED_SOURCES_KEY, VALIDATION_CACHE_TTL_MS, REJECTED_CACHE_TTL_MS, TRANSIENT_CACHE_TTL_MS, MediaSourceValidationService, mediaSourceValidationService;
 var init_mediaSourceValidationService = __esm({
   "src/core/providers/mediaSourceValidationService.ts"() {
     init_sourceConfidenceEngine();
+    init_mediaQualityPolicy();
+    init_sourceIdentity();
     init_streamQuarantineService();
     init_videoAdBlocker();
     init_audioPreferenceService();
@@ -7626,7 +8431,7 @@ var init_mediaSourceValidationService = __esm({
        * Gera uma chave única e estável para a fonte
        */
       getSourceKey(mediaId, stream, season, episode) {
-        const rawUrl = stream.url || stream.infoHash || `${stream.name}-${stream.title}`;
+        const rawUrl = stream.url ? extractNonSecretUrlIdentityBasis(stream.url) || stream.url.split("?")[0] : stream.infoHash || `${stream.name}-${stream.title}`;
         const epKey = season !== void 0 && episode !== void 0 ? `_s${season}e${episode}` : "";
         return `${mediaId.toLowerCase()}${epKey}_${rawUrl.toLowerCase()}`;
       }
@@ -7645,6 +8450,9 @@ var init_mediaSourceValidationService = __esm({
                 if (item && item.sourceId && item.lastChecked) {
                   const ttl = item.availability === "rejected" ? REJECTED_CACHE_TTL_MS : item.availability === "ready" ? VALIDATION_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS;
                   if (now - item.lastChecked < ttl) {
+                    if (item.originalStream && !evaluateSourceQualityEligibility(item.originalStream).eligible) {
+                      continue;
+                    }
                     if (item.canonicalIdentity && item.originalStream) {
                       const conf = sourceConfidenceEngine.evaluate(item.originalStream, item.canonicalIdentity);
                       if (!conf.isMatch || conf.confidence === "REJECTED" || conf.confidence === "QUARANTINED") {
@@ -7662,12 +8470,19 @@ var init_mediaSourceValidationService = __esm({
         }
       }
       /**
-       * Salva cache persistente
+       * Salva cache persistente (sanitizado: nunca persiste tokens assinados ou query strings sensíveis em localStorage!)
        */
       saveToStorage() {
         if (typeof window === "undefined" || !window.localStorage) return;
         try {
-          const items = Array.from(this.cache.values()).slice(-500);
+          const items = Array.from(this.cache.values()).slice(-300).map((rec) => ({
+            ...rec,
+            url: rec.url ? rec.url.split("?")[0] : rec.url,
+            originalStream: rec.originalStream ? {
+              ...rec.originalStream,
+              url: rec.originalStream.url ? rec.originalStream.url.split("?")[0] : rec.originalStream.url
+            } : rec.originalStream
+          }));
           localStorage.setItem(STORAGE_VALIDATED_SOURCES_KEY, JSON.stringify(items));
         } catch (e) {
           console.warn("[MediaSourceValidationService] Erro ao salvar cache de valida\xE7\xE3o:", e);
@@ -7677,11 +8492,11 @@ var init_mediaSourceValidationService = __esm({
        * Extrai o tipo de stream a partir da URL
        */
       detectStreamType(url) {
-        const clean2 = url.toLowerCase().split("?")[0];
-        if (clean2.includes(".m3u8")) return "hls";
-        if (clean2.includes(".mpd")) return "dash";
-        if (clean2.endsWith(".mp4") || clean2.endsWith(".m4v")) return "mp4";
-        if (clean2.endsWith(".webm")) return "webm";
+        const clean = url.toLowerCase().split("?")[0];
+        if (clean.includes(".m3u8")) return "hls";
+        if (clean.includes(".mpd")) return "dash";
+        if (clean.endsWith(".mp4") || clean.endsWith(".m4v")) return "mp4";
+        if (clean.endsWith(".webm")) return "webm";
         return "unknown";
       }
       /**
@@ -7723,7 +8538,7 @@ var init_mediaSourceValidationService = __esm({
           else if (q.includes("480")) qualities.push("480p");
           else if (q.includes("360")) qualities.push("360p");
         }
-        return qualities.length > 0 ? qualities : ["1080p"];
+        return qualities;
       }
       /**
        * Retorna a resolução mais alta confirmada de um stream individual
@@ -7736,7 +8551,7 @@ var init_mediaSourceValidationService = __esm({
         if (resolutions.includes("720p")) return "720p";
         if (resolutions.includes("480p")) return "480p";
         if (resolutions.includes("360p")) return "360p";
-        return resolutions[0] || "1080p";
+        return resolutions[0] || "Auto";
       }
       /**
        * Validação técnica profunda e centralizada de uma fonte Stremio
@@ -7791,6 +8606,33 @@ var init_mediaSourceValidationService = __esm({
             validationState: "rejected",
             lastChecked: now,
             rejectionReason: "Stream sem URL v\xE1lida de reprodu\xE7\xE3o",
+            originalStream: stream
+          };
+        }
+        const qualityEval = evaluateSourceQualityEligibility(stream, {
+          targetTitle: context.mediaTitle,
+          mediaType: context.mediaType
+        });
+        if (!qualityEval.eligible) {
+          return {
+            mediaId: context.mediaId,
+            sourceId: sourceKey,
+            providerId,
+            providerName,
+            url: rawUrl.split("?")[0],
+            season: context.season,
+            episode: context.episode,
+            streamType: this.detectStreamType(rawUrl),
+            audioLanguages: [],
+            availableAudioTracks: [],
+            availableResolutions: [],
+            resolutionsByAudioTrack: {},
+            hasFunctionalAudio: false,
+            audioValidationReason: qualityEval.reason || "Fonte proibida pela pol\xEDtica de qualidade/CAM",
+            availability: "rejected",
+            validationState: "rejected",
+            lastChecked: now,
+            rejectionReason: qualityEval.reason || "Fonte bloqueada pela pol\xEDtica anti-CAM",
             originalStream: stream
           };
         }
@@ -8051,13 +8893,22 @@ var init_mediaSourceValidationService = __esm({
         return this.cache.get(sourceKey);
       }
       /**
-       * Invalida registros de uma fonte quando ocorre erro de reprodução
+       * Invalida registros de uma fonte quando ocorre erro de reprodução.
+       * Falhas de token expirado/HTTP 401-403-410/rede usam TTL transitório (3m) em vez de banimento de 6h!
        */
       invalidateSource(mediaId, streamUrl, reason) {
+        const cleanUrl = String(streamUrl || "").split("?")[0];
+        const isTransientOrExpired = /\b(?:401|403|410|429|5\d\d)\b|expirad|expired|token|timeout|rede|network|buffer|abort|cancel/i.test(reason || "");
         for (const record of this.cache.values()) {
-          if (record.mediaId === mediaId && record.url === streamUrl) {
-            record.availability = "rejected";
-            record.validationState = "rejected";
+          const recCleanUrl = String(record.url || "").split("?")[0];
+          if (record.mediaId === mediaId && (record.url === streamUrl || recCleanUrl === cleanUrl)) {
+            if (isTransientOrExpired) {
+              record.availability = "unavailable";
+              record.validationState = "discovered";
+            } else {
+              record.availability = "rejected";
+              record.validationState = "rejected";
+            }
             record.rejectionReason = reason;
             record.lastChecked = Date.now();
           }
@@ -13263,8 +14114,26 @@ var init_sourceQualityMemory = __esm({
         }
         this.persist();
       }
+      recordPlaybackStable(dim, metrics, now = Date.now()) {
+        const rec = this.getOrCreate(dim, now);
+        if (rec.confirmedPlaybacks === 0) {
+          rec.confirmedPlaybacks = 1;
+          rec.attempts = Math.max(rec.attempts, 1);
+        }
+        rec.stablePlaybacks = Math.min(rec.confirmedPlaybacks, rec.stablePlaybacks + 1);
+        rec.observedCompatible = true;
+        rec.consecutiveFailures = 0;
+        rec.lastSuccessAt = now;
+        rec.lastVerifiedAt = now;
+        if (typeof metrics.watchDurationMs === "number" && metrics.watchDurationMs > 0) {
+          rec.totalWatchMs += metrics.watchDurationMs;
+          rec.totalBufferingMs += Math.max(0, metrics.bufferingMs || 0);
+          rec.bufferingRate = rec.totalWatchMs > 0 ? Number(Math.min(1, rec.totalBufferingMs / rec.totalWatchMs).toFixed(4)) : 0;
+        }
+        this.persist();
+      }
       recordFailure(dim, input, now = Date.now()) {
-        if (input.category === "USER_CANCELLED") return;
+        if (input.category === "USER_CANCELLED" || input.category === "HTTP_AUTH") return;
         const rec = this.getOrCreate(dim, now);
         rec.attempts = Math.max(rec.attempts, rec.confirmedPlaybacks + rec.startupFailures + 1);
         if (input.phase === "startup") rec.startupFailures += 1;
@@ -13907,8 +14776,9 @@ var init_PlaybackOptimizerService = __esm({
           if (totalDev > 0) {
             const devSuccessRate = devStats.confirmedStarts / totalDev;
             if (devSuccessRate >= 0.8) score += 5e3;
-            else if (devSuccessRate < 0.3) score -= 7e3;
-            if (devStats.avgTtffMs < 1200) score += 3e3;
+            else if (totalDev >= 3 && devSuccessRate < 0.3) score -= 5e3;
+            else if (devStats.failedStarts > devStats.confirmedStarts) score -= 1200;
+            if (devStats.confirmedStarts > 0 && devStats.avgTtffMs < 1200) score += 3e3;
           }
         }
         try {
@@ -14256,20 +15126,21 @@ function getDevicePlaybackProfile() {
   };
 }
 function normalizeSourceUrlKey(url) {
-  try {
-    const decoded = decodeURIComponent(url);
-    return decoded.split("?")[0].trim().toLowerCase();
-  } catch {
-    return url.split("?")[0].trim().toLowerCase();
+  const trimmed = String(url || "").trim();
+  const routeBasis = extractNonSecretUrlIdentityBasis(trimmed) || trimmed.split("?")[0].toLowerCase();
+  const qIndex = trimmed.indexOf("?");
+  const queryPart = qIndex >= 0 ? trimmed.slice(qIndex + 1) : "";
+  if (queryPart) {
+    return `${routeBasis}#q:${fnv1a64Hex(queryPart)}`;
   }
+  return routeBasis;
 }
 function isSourceTemporarilyProblematic(url) {
   if (!url) return false;
   const key = normalizeSourceUrlKey(url);
   const record = problematicSources.get(key);
   if (!record) return false;
-  const age = Date.now() - record.timestamp;
-  if (age > PROBLEMATIC_COOLDOWN_MS) {
+  if (Date.now() > record.expiresAt) {
     problematicSources.delete(key);
     return false;
   }
@@ -14283,6 +15154,9 @@ function isSourceTechnicallyPlayable(stream, profile) {
   } catch {
   }
   const normUrl = url.toLowerCase();
+  if (!evaluateSourceQualityEligibility(stream).eligible) {
+    return false;
+  }
   if (isSourceTemporarilyProblematic(url)) {
     return false;
   }
@@ -14320,22 +15194,27 @@ function isSourceTechnicallyPlayable(stream, profile) {
 function isSourcePlayableHere(stream) {
   return isSourceTechnicallyPlayable(stream);
 }
-var PROBLEMATIC_COOLDOWN_MS, problematicSources;
+var PROBLEMATIC_COOLDOWN_MS, EXPIRED_TOKEN_COOLDOWN_MS, problematicSources;
 var init_sourceReadiness = __esm({
   "src/core/providers/sourceReadiness.ts"() {
     init_mediaLoadingTracker();
     init_deviceCapabilityDetector();
-    PROBLEMATIC_COOLDOWN_MS = 15 * 60 * 1e3;
+    init_mediaQualityPolicy();
+    init_sourceIdentity();
+    PROBLEMATIC_COOLDOWN_MS = 5 * 60 * 1e3;
+    EXPIRED_TOKEN_COOLDOWN_MS = 2 * 60 * 1e3;
     problematicSources = /* @__PURE__ */ new Map();
   }
 });
 
 // src/core/providers/sourceMemory.ts
-function sourceReference(stream) {
-  return [clean(stream.name), clean(stream.title), clean(stream.sourceType || ""), clean(stream.quality || "")].join("|");
-}
 function getRememberedSources(identity) {
-  const key = JSON.stringify(identity);
+  const key = JSON.stringify({
+    canonicalId: identity.canonicalId,
+    mediaType: identity.mediaType,
+    season: identity.season,
+    episode: identity.episode
+  });
   const cached = memoryCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.promise;
   const params = new URLSearchParams({
@@ -14344,34 +15223,89 @@ function getRememberedSources(identity) {
     season: String(identity.season),
     episode: String(identity.episode)
   });
-  const promise = fetch(`/api/db/source-memory?${params}`, { signal: AbortSignal.timeout(1200) }).then(async (response2) => response2.ok ? (await response2.json()).sources : []).catch(() => []);
+  const promise = fetch(`/api/db/source-memory?${params}`, { signal: AbortSignal.timeout(1200) }).then(async (response2) => response2.ok ? (await response2.json()).sources : []).then((sources) => {
+    return (Array.isArray(sources) ? sources : []).filter((row) => {
+      if (row.releaseTier === "cam_blocked" || row.releaseTier === "cam_suspect") return false;
+      const parts = String(row.sourceRef || "").split("|");
+      return evaluateSourceQualityEligibility({
+        name: parts[0],
+        title: parts[1],
+        quality: parts[3],
+        providerId: row.providerId
+      }).eligible;
+    });
+  }).catch(() => []);
   memoryCache.set(key, { expires: Date.now() + 3e4, promise });
   return promise;
 }
-function prioritizeRememberedSources(streams, remembered) {
-  if (remembered.length === 0 || streams.length < 2) return streams;
-  const scores = new Map(remembered.map((row) => [
-    `${row.providerId}|${row.sourceRef}`,
-    row.score * (row.trusted ? 1 : 0.2)
-  ]));
-  return streams.map((stream, index2) => ({ stream, index: index2 })).sort((a, b) => {
-    const aReady = isSourcePlayableHere(a.stream);
-    const bReady = isSourcePlayableHere(b.stream);
-    if (aReady !== bReady) return aReady ? -1 : 1;
-    const aTier = a.stream._smartPriority || { dubbed_ptbr: 1, dual_audio: 2, original: 3, foreign: 6 }[audioPreferenceService.analyzeAudio(a.stream).tier];
-    const bTier = b.stream._smartPriority || { dubbed_ptbr: 1, dual_audio: 2, original: 3, foreign: 6 }[audioPreferenceService.analyzeAudio(b.stream).tier];
-    if (aTier !== bTier) return aTier - bTier;
-    const aScore = scores.get(`${a.stream.providerId}|${sourceReference(a.stream)}`) || 0;
-    const bScore = scores.get(`${b.stream.providerId}|${sourceReference(b.stream)}`) || 0;
-    return bScore - aScore || a.index - b.index;
-  }).map((entry) => entry.stream);
+function matchesRememberedRow(stream, streamId, row) {
+  if (row.providerId !== stream.providerId) return false;
+  if (row.sourceFingerprint && row.sourceFingerprint === streamId.sourceFingerprint) return true;
+  if (!row.sourceFingerprint && row.sourceRef === streamId.sourceRef) return true;
+  return false;
 }
-var clean, memoryCache;
+function prioritizeRememberedSources(streams, remembered, confirmedVersion) {
+  if (!streams || streams.length === 0) return [];
+  const eligibleStreams = streams.filter((s) => evaluateSourceQualityEligibility(s).eligible);
+  if (eligibleStreams.length < 2) return eligibleStreams;
+  const hasConfirmed = Boolean(confirmedVersion && confirmedVersion.releaseTier !== "cam_blocked" && confirmedVersion.releaseTier !== "cam_suspect");
+  const eligibleRemembered = (remembered || []).filter(
+    (row) => row.score > 0 && row.releaseTier !== "cam_blocked" && row.releaseTier !== "cam_suspect"
+  );
+  if (!hasConfirmed && eligibleRemembered.length === 0) return eligibleStreams;
+  const annotated = eligibleStreams.map((stream, index2) => {
+    const idDesc = buildStableSourceIdentity(stream);
+    const ready = isSourcePlayableHere(stream);
+    const tier = stream._smartPriority || { dubbed_ptbr: 1, dual_audio: 2, original: 3, foreign: 6 }[audioPreferenceService.analyzeAudio(stream).tier];
+    const releaseRank = getReleaseTierRank(idDesc.releaseTier);
+    let exactContinuityRank = 0;
+    if (hasConfirmed && confirmedVersion) {
+      if (idDesc.sourceFingerprint === confirmedVersion.sourceFingerprint) {
+        exactContinuityRank = 3;
+      } else if (idDesc.providerFileId === confirmedVersion.providerFileId) {
+        exactContinuityRank = 2;
+      } else if (idDesc.providerId === confirmedVersion.providerId && idDesc.sourceRef === confirmedVersion.sourceRef) {
+        exactContinuityRank = 1;
+      }
+    }
+    let memScore = 0;
+    for (const row of eligibleRemembered) {
+      if (matchesRememberedRow(stream, idDesc, row)) {
+        const weight = row.trusted ? 1 : 0.25;
+        memScore = Math.max(memScore, row.score * weight);
+      }
+    }
+    return {
+      stream,
+      index: index2,
+      ready,
+      tier,
+      releaseRank,
+      exactContinuityRank,
+      memScore,
+      smartScore: Number(stream._smartScore || 0)
+    };
+  });
+  annotated.sort((a, b) => {
+    if (a.ready !== b.ready) return a.ready ? -1 : 1;
+    if (a.exactContinuityRank !== b.exactContinuityRank) {
+      return b.exactContinuityRank - a.exactContinuityRank;
+    }
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.releaseRank !== b.releaseRank) return b.releaseRank - a.releaseRank;
+    if (a.memScore !== b.memScore) return b.memScore - a.memScore;
+    if (a.smartScore !== b.smartScore) return b.smartScore - a.smartScore;
+    return a.index - b.index;
+  });
+  return annotated.map((entry) => entry.stream);
+}
+var memoryCache;
 var init_sourceMemory = __esm({
   "src/core/providers/sourceMemory.ts"() {
     init_audioPreferenceService();
     init_sourceReadiness();
-    clean = (value) => (value || "").replace(/https?:\/\/\S+/gi, "").replace(/(?:token|key|auth|signature|expires)\s*[:=]\s*\S+/gi, "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 110);
+    init_sourceIdentity();
+    init_mediaQualityPolicy();
     memoryCache = /* @__PURE__ */ new Map();
   }
 });
@@ -14476,9 +15410,10 @@ function classifyFailureCategory(input) {
       targetState: "REJECTED",
       directive: "switch_source",
       retryable: false,
-      quarantineSource: true,
+      // URL assinada expirada frequentemente retorna página HTML de erro; jamais banir permanentemente em localStorage!
+      quarantineSource: false,
       countsAgainstCircuitBreaker: false,
-      userMessage: "O servidor retornou uma p\xE1gina inv\xE1lida em vez de v\xEDdeo."
+      userMessage: "O servidor retornou uma resposta inv\xE1lida ou link expirado em vez de v\xEDdeo."
     };
   }
   if (status === 401 || status === 403) {
@@ -15085,11 +16020,11 @@ var init_providerScheduler = __esm({
 // src/core/providers/providerRegistry.ts
 function stremioEpisodeId(baseId, episode) {
   if (!episode || !baseId) return baseId;
-  const clean2 = baseId.trim();
-  if (/:\d+:\d+$/.test(clean2) || clean2.startsWith("kitsu:") && /:\d+$/.test(clean2)) {
-    return clean2;
+  const clean = baseId.trim();
+  if (/:\d+:\d+$/.test(clean) || clean.startsWith("kitsu:") && /:\d+$/.test(clean)) {
+    return clean;
   }
-  return `${clean2}:${episode.season}:${episode.episode}`;
+  return `${clean}:${episode.season}:${episode.episode}`;
 }
 function findCatalogEpisode(episodes2, requested) {
   const season = requested?.season ?? 1;
@@ -15139,6 +16074,8 @@ var init_providerRegistry = __esm({
     init_LruCache();
     init_sourceMemory();
     init_sourceReadiness();
+    init_mediaQualityPolicy();
+    init_sourceIdentity();
     init_animeSeasonNormalizer();
     init_providerScheduler();
     init_sourceStateMachine();
@@ -15396,7 +16333,7 @@ var init_providerRegistry = __esm({
       constructor() {
         this.providers = [];
         this.providerFailures = /* @__PURE__ */ new Map();
-        this.cache = new LruCache(100, 15 * 60 * 1e3);
+        this.cache = new LruCache(100, 5 * 60 * 1e3);
         this.negativeCache = new LruCache(100, 15 * 1e3);
         // 15s de expiração rápida para cache negativo
         this.pending = /* @__PURE__ */ new Map();
@@ -15405,13 +16342,13 @@ var init_providerRegistry = __esm({
         this.inFlightConsumers = /* @__PURE__ */ new Map();
         this.inFlightControllers = /* @__PURE__ */ new Map();
         this.cacheGeneration = 0;
-        this.CACHE_TTL_MS = 15 * 60 * 1e3;
-        // 15 minutos de retenção em cache
-        this.STALE_TTL_MS = 3 * 60 * 1e3;
+        this.CACHE_TTL_MS = 5 * 60 * 1e3;
+        // 5 minutos para mitigar expiração de tokens assinados
+        this.STALE_TTL_MS = 2 * 60 * 1e3;
         this.loadProviders();
         this.resetCircuitBreakers();
       }
-      // 3 minutos de fresh (stale-while-revalidate após isso)
+      // 2 minutos de fresh (stale-while-revalidate após isso)
       isCancelled(cacheKey) {
         const consumers = this.inFlightConsumers.get(cacheKey);
         if (!consumers || consumers.size === 0) return false;
@@ -15915,16 +16852,26 @@ var init_providerRegistry = __esm({
         }
         if (options?.forceRefresh || options?.bypassNegativeCache) {
           this.negativeCache.delete(cacheKey);
+          if (options?.forceRefresh) {
+            this.cache.delete(cacheKey);
+          }
         } else {
           const cached = this.cache.get(cacheKey);
           if (cached && cached.streams.length > 0) {
             const age = Date.now() - cached.timestamp;
-            if (age < this.CACHE_TTL_MS) {
-              options?.onProgressiveStreams?.(cached.streams);
+            const stillPlayableCached = cached.streams.filter(
+              (s) => evaluateSourceQualityEligibility(s, {
+                targetTitle: id.title,
+                originalTitle: id.originalTitle,
+                mediaType: type
+              }).eligible && isSourceTechnicallyPlayable(s)
+            );
+            if (age < this.CACHE_TTL_MS && stillPlayableCached.length > 0) {
+              options?.onProgressiveStreams?.(stillPlayableCached);
               if (options?.onProviderResult) {
                 const providers = this.getEligibleProviders();
                 for (const p of providers) {
-                  const count2 = cached.streams.filter((s) => s.providerId === p.id).length;
+                  const count2 = stillPlayableCached.filter((s) => s.providerId === p.id).length;
                   options.onProviderResult({
                     providerId: p.id,
                     providerName: p.name,
@@ -15937,7 +16884,7 @@ var init_providerRegistry = __esm({
                 }
               }
               if (age >= this.STALE_TTL_MS && !this.pending.has(cacheKey)) {
-                const bgRequest = this.resolveStreamsFresh(type, id, episode, cacheKey, this.cacheGeneration).catch(() => []).finally(() => {
+                const bgRequest = this.resolveStreamsFresh(type, id, episode, cacheKey, this.cacheGeneration, { forceRefresh: true }).catch(() => []).finally(() => {
                   if (this.pending.get(cacheKey) === bgRequest) {
                     this.pending.delete(cacheKey);
                     this.inFlightConsumers.delete(cacheKey);
@@ -15947,7 +16894,9 @@ var init_providerRegistry = __esm({
                 this.pending.set(cacheKey, bgRequest);
               }
               releaseListener();
-              return Promise.resolve(cached.streams);
+              return Promise.resolve(stillPlayableCached);
+            } else if (stillPlayableCached.length === 0) {
+              this.cache.delete(cacheKey);
             }
           }
           if (!options?.bypassNegativeCache) {
@@ -16318,10 +17267,17 @@ var init_providerRegistry = __esm({
           }
         }
         const identity = canonicalIdentityService.buildIdentity(itemTarget, enrichedEpisode);
+        const canonicalMediaType = identity.canonicalId?.split(":")[0] || type;
+        const confirmedVersion = identity.canonicalId ? sourceContinuityStore.getConfirmedVersion({
+          canonicalId: identity.canonicalId,
+          mediaType: canonicalMediaType,
+          season: episode?.season || 0,
+          episode: episode?.episode || 0
+        }) : null;
         const remembered = await Promise.race([
           getRememberedSources({
             canonicalId: identity.canonicalId || "",
-            mediaType: identity.canonicalId?.split(":")[0] || type,
+            mediaType: canonicalMediaType,
             season: episode?.season || 0,
             episode: episode?.episode || 0
           }),
@@ -16349,6 +17305,9 @@ var init_providerRegistry = __esm({
         }
         if (stremioId) {
           const sortedAddons = [...stremioAddons].sort((a, b) => {
+            const confirmedA = confirmedVersion && confirmedVersion.providerId === a.id ? 1 : 0;
+            const confirmedB = confirmedVersion && confirmedVersion.providerId === b.id ? 1 : 0;
+            if (confirmedA !== confirmedB) return confirmedB - confirmedA;
             const memoryA = remembered.find((row) => row.providerId === a.id)?.score || 0;
             const memoryB = remembered.find((row) => row.providerId === b.id)?.score || 0;
             if (memoryA !== memoryB) return memoryB - memoryA;
@@ -16367,6 +17326,7 @@ var init_providerRegistry = __esm({
             const startProviderTime = Date.now();
             let providerSuccess = false;
             let providerStreamCount = 0;
+            let providerCamRejectedCount = 0;
             let providerError;
             let httpStatusCode;
             let retryAfterMs;
@@ -16556,6 +17516,16 @@ var init_providerRegistry = __esm({
                 if (parsedStreams.length > 0) {
                   providerSuccess = true;
                   providerStreamCount = parsedStreams.length;
+                  for (const ps of parsedStreams) {
+                    const qEval = evaluateSourceQualityEligibility(ps, {
+                      targetTitle,
+                      originalTitle,
+                      mediaType: type
+                    });
+                    if (!qEval.eligible && (qEval.isProhibitedCam || qEval.isEmbeddedAd)) {
+                      providerCamRejectedCount++;
+                    }
+                  }
                   this.providerFailures.delete(addon.id);
                   return parsedStreams;
                 }
@@ -16612,21 +17582,24 @@ var init_providerRegistry = __esm({
                 providerScheduler.releaseHalfOpenProbe(addon.id);
               }
               const providerQueryConcluded = outcome === "SUCCESS_WITH_STREAMS" || outcome === "SUCCESS_EMPTY";
-              playbackOptimizerService.recordProviderResult(addon.id, duration, providerQueryConcluded);
-              mediaLoadingTracker.recordProviderAttempt(rawTargetId, {
-                providerId: addon.id,
-                providerName: addon.name,
-                durationMs: duration,
-                success: providerQueryConcluded,
-                streamCount: providerStreamCount,
-                error: providerError
-              });
+              if (!userAborted && outcome !== "CANCELLED") {
+                playbackOptimizerService.recordProviderResult(addon.id, duration, providerQueryConcluded);
+                mediaLoadingTracker.recordProviderAttempt(rawTargetId, {
+                  providerId: addon.id,
+                  providerName: addon.name,
+                  durationMs: duration,
+                  success: providerQueryConcluded,
+                  streamCount: providerStreamCount,
+                  error: providerError
+                });
+              }
               const attemptDetail = {
                 providerId: addon.id,
                 providerName: addon.name,
                 durationMs: duration,
                 outcome,
                 streamCount: providerStreamCount,
+                camRejectedCount: providerCamRejectedCount > 0 ? providerCamRejectedCount : void 0,
                 httpStatus: httpStatusCode,
                 isTimeout,
                 success: providerQueryConcluded,
@@ -16668,9 +17641,10 @@ var init_providerRegistry = __esm({
                     const rankedInterim = sourceSelectionService.rankStreams(cleanInterim, {
                       hasExternalPtSub: false,
                       preferDubbed: true,
-                      identity
+                      identity,
+                      bypassCache: true
                     });
-                    notifyProgressive(prioritizeRememberedSources(rankedInterim, remembered));
+                    notifyProgressive(prioritizeRememberedSources(rankedInterim, remembered, confirmedVersion));
                   }
                 }
                 if (!options?.isRetryAttempt) {
@@ -16760,7 +17734,9 @@ var init_providerRegistry = __esm({
         const deduplicatedStreams = [];
         for (const s of cleanStreams) {
           const hashKey = s.infoHash ? `hash:${s.infoHash.toLowerCase()}:${s.fileIdx || 0}` : "";
-          const urlKey = s.url ? `url:${s.url.trim().toLowerCase().split("?")[0]}` : "";
+          const urlBasis = s.url ? extractNonSecretUrlIdentityBasis(s.url) : "";
+          const binge = String(s.behaviorHints?.bingeGroup || "").toLowerCase();
+          const urlKey = s.url ? urlBasis.includes("<ephemeral>") ? `ephem:${s.providerId || ""}:${binge}:${(s.name || "").toLowerCase()}:${(s.title || "").toLowerCase()}:${s.url.trim().toLowerCase()}` : `url:${urlBasis || s.url.trim().toLowerCase().split("?")[0]}` : "";
           const primaryKey2 = hashKey || urlKey;
           if (primaryKey2) {
             if (seenStreamKeys.has(primaryKey2)) {
@@ -16778,8 +17754,9 @@ var init_providerRegistry = __esm({
           hasExternalPtSub,
           preferDubbed: true,
           identity,
-          cacheKey: `${effectiveCacheKey}_hasPt${hasExternalPtSub}`
-        }), remembered);
+          cacheKey: `${effectiveCacheKey}_hasPt${hasExternalPtSub}`,
+          bypassCache: Boolean(options?.forceRefresh || options?.bypassNegativeCache || options?.isRetryAttempt)
+        }), remembered, confirmedVersion);
         if (imdbStr === "tt0409591") {
           sorted.sort(
             (a, b) => Number(b.providerId === "fenixflix-animes" && /\/naruto-classico-dublado\/\d+\.mp4\/index\.m3u8(?:\?|$)/i.test(b.url || "")) - Number(a.providerId === "fenixflix-animes" && /\/naruto-classico-dublado\/\d+\.mp4\/index\.m3u8(?:\?|$)/i.test(a.url || ""))
@@ -16987,8 +17964,8 @@ var init_AdultContentService = __esm({
        */
       isIntentionalAdultSearch(query, availableAdultTitles = []) {
         if (!query || !query.trim()) return false;
-        const clean2 = query.toLowerCase().trim();
-        if (this.isIllegalOrExploitative(clean2)) return false;
+        const clean = query.toLowerCase().trim();
+        if (this.isIllegalOrExploitative(clean)) return false;
         const genericTerms = /* @__PURE__ */ new Set([
           "a",
           "o",
@@ -17028,7 +18005,7 @@ var init_AdultContentService = __esm({
           "animacao",
           "anima\xE7\xE3o"
         ]);
-        if (genericTerms.has(clean2) || clean2.length < 3) {
+        if (genericTerms.has(clean) || clean.length < 3) {
           return false;
         }
         const explicitAdultSearchTerms = [
@@ -17045,13 +18022,13 @@ var init_AdultContentService = __esm({
           "er\xF3tica",
           "sexo"
         ];
-        if (explicitAdultSearchTerms.some((term) => clean2 === term || clean2.startsWith(`${term} `) || clean2.endsWith(` ${term}`))) {
+        if (explicitAdultSearchTerms.some((term) => clean === term || clean.startsWith(`${term} `) || clean.endsWith(` ${term}`))) {
           return true;
         }
         if (availableAdultTitles.length > 0) {
           const match = availableAdultTitles.some((t) => {
             const normTitle = t.toLowerCase().trim();
-            return normTitle === clean2 || clean2.length >= 4 && normTitle.includes(clean2);
+            return normTitle === clean || clean.length >= 4 && normTitle.includes(clean);
           });
           if (match) return true;
         }
@@ -17128,174 +18105,36 @@ var init_AdultContentService = __esm({
   }
 });
 
-// src/core/time/trustedTimeService.ts
-var TrustedTimeService, trustedTimeService;
-var init_trustedTimeService = __esm({
-  "src/core/time/trustedTimeService.ts"() {
-    TrustedTimeService = class _TrustedTimeService {
-      constructor() {
-        this.serverOffsetMs = 0;
-        this.isSynchronized = false;
-        this.mockTimestamp = null;
-        this.syncPromise = null;
-        this.initSync();
-      }
-      static getInstance() {
-        if (!_TrustedTimeService.instance) {
-          _TrustedTimeService.instance = new _TrustedTimeService();
-        }
-        return _TrustedTimeService.instance;
-      }
-      /**
-       * Sincroniza o relógio do cliente com o servidor
-       */
-      async syncWithServer() {
-        if (typeof window === "undefined") return;
-        try {
-          const before = Date.now();
-          const res = await fetch("/api/time", { signal: AbortSignal.timeout(3e3) });
-          if (res.ok) {
-            const data = await res.json();
-            const after = Date.now();
-            const roundtrip = after - before;
-            const serverEpoch = typeof data.epoch === "number" ? data.epoch : Date.parse(data.iso || "");
-            if (!isNaN(serverEpoch)) {
-              this.serverOffsetMs = serverEpoch - (before + Math.floor(roundtrip / 2));
-              this.isSynchronized = true;
-            }
-          }
-        } catch {
-        }
-      }
-      initSync() {
-        if (typeof window !== "undefined") {
-          this.syncWithServer().catch(() => {
-          });
-          setInterval(() => {
-            this.syncWithServer().catch(() => {
-            });
-          }, 15 * 60 * 1e3);
-        }
-      }
-      /**
-       * Retorna o timestamp confiável atual (em milissegundos)
-       */
-      getNow() {
-        if (this.mockTimestamp !== null) {
-          return this.mockTimestamp;
-        }
-        return Date.now() + this.serverOffsetMs;
-      }
-      /**
-       * Retorna o objeto Date confiável atual
-       */
-      getDate() {
-        return new Date(this.getNow());
-      }
-      /**
-       * Retorna a string ISO-8601 correspondente ao tempo confiável
-       */
-      getIsoString() {
-        return new Date(this.getNow()).toISOString();
-      }
-      /**
-       * Define um timestamp simulado para fins de testes automatizados
-       */
-      setMockTime(time) {
-        if (time === null) {
-          this.mockTimestamp = null;
-          return;
-        }
-        if (typeof time === "string") {
-          const parsed = Date.parse(time);
-          if (isNaN(parsed)) throw new Error(`[TrustedTimeService] Data inv\xE1lida para mock: ${time}`);
-          this.mockTimestamp = parsed;
-        } else {
-          this.mockTimestamp = time;
-        }
-      }
-      /**
-       * Reseta qualquer mock de tempo ativo
-       */
-      resetMockTime() {
-        this.mockTimestamp = null;
-      }
-    };
-    trustedTimeService = TrustedTimeService.getInstance();
-  }
-});
-
 // src/core/catalog/CamBlockerEngine.ts
 var CamBlockerEngine;
 var init_CamBlockerEngine = __esm({
   "src/core/catalog/CamBlockerEngine.ts"() {
     init_theatricalFilterService();
+    init_mediaQualityPolicy();
     CamBlockerEngine = class {
-      static {
-        // Padrões canônicos de gravações de sala de cinema
-        this.CAM_PATTERNS = [
-          /\bcam\b/i,
-          /\bhd-?cam\b/i,
-          /\bcam-?rip\b/i,
-          /\bcamrip\b/i,
-          /\btelesync\b/i,
-          /\btele-?sync\b/i,
-          /\bhd-?ts\b/i,
-          /\bhdts\b/i,
-          /\btele-?cine\b/i,
-          /\btelecine\b/i,
-          /\b\d+p\s*tc\b/i,
-          /\b\d+p\s*ts\b/i,
-          /\bdvdscr\b/i,
-          /\bscreener\b/i,
-          /\bdvd-?screener\b/i,
-          /\bcinema-?rip\b/i,
-          /\btheater-?rip\b/i,
-          /\btheatre-?rip\b/i,
-          /\bline-?audio\b/i,
-          /\bmic-?audio\b/i,
-          /\bdirect-?mic\b/i,
-          /\bworkprint\b/i,
-          /\bcinemax-?cam\b/i,
-          /\bc1nem4\b/i,
-          /\bhive-?cm8\b/i,
-          /\bcam-?latino\b/i,
-          /\bcam-?legendado\b/i,
-          /\bcam-?dublado\b/i,
-          /\bgravado-?no-?cinema\b/i,
-          /\bfilme-?de-?cinema\b/i,
-          /\bcinema\s*hd\b/i,
-          /\bqualidade\s*cinema\b/i
-        ];
-      }
       /**
-       * Avalia uma fonte de vídeo contra evidências de gravação de cinema.
+       * Avalia uma fonte de vídeo contra evidências de gravação de cinema usando a política central unificada.
        */
       static evaluateStream(stream, targetItem) {
-        const sName = stream.name || "";
-        const sTitle = stream.title || "";
-        const sUrl = stream.url || "";
-        const combined = `${sName} ${sTitle} ${sUrl}`.toLowerCase();
-        const matchedSignatures = [];
-        for (const pattern of this.CAM_PATTERNS) {
-          if (pattern.test(combined)) {
-            matchedSignatures.push(pattern.source);
-          }
-        }
-        if (matchedSignatures.length > 0) {
+        const qualityEval = evaluateSourceQualityEligibility(stream, {
+          targetTitle: targetItem?.title,
+          originalTitle: targetItem?.originalTitle,
+          mediaType: targetItem?.type === "FILME" || targetItem?.mediaFormat === "movie" ? "movie" : void 0
+        });
+        if (qualityEval.isProhibitedCam || qualityEval.isEmbeddedAd || qualityEval.isTrailerOrSample) {
           return {
             isCam: true,
-            confidence: "DEFINITIVE",
-            reason: `Rejeitado: assinatura de grava\xE7\xE3o de cinema detectada (${matchedSignatures[0]})`,
-            matchedSignatures
+            confidence: qualityEval.rejectionCode === "THEATER_MIC_AUDIO" ? "HIGH" : "DEFINITIVE",
+            reason: qualityEval.reason || "Rejeitado: grava\xE7\xE3o de cinema ou fonte proibida detectada",
+            matchedSignatures: qualityEval.matchedSignatures
           };
         }
-        if (/\b(mic|line\s*in|audio\s*de\s*cinema|gravado\s*em\s*sala)\b/i.test(`${sTitle} ${sName}`)) {
+        if (qualityEval.sourceOrigin === "suspect_theatrical") {
           return {
             isCam: true,
-            confidence: "HIGH",
-            reason: "Rejeitado: \xE1udio de microfone de cinema detectado",
-            matchedSignatures: ["mic_audio"]
+            confidence: "SUSPECT",
+            reason: qualityEval.reason || "Rejeitado preventivamente: fonte teatral n\xE3o verificada",
+            matchedSignatures: qualityEval.matchedSignatures
           };
         }
         if (targetItem) {
@@ -18127,7 +18966,9 @@ var init_theatricalFilterService = __esm({
   "src/core/catalog/theatricalFilterService.ts"() {
     init_types();
     init_tmdbClient();
+    init_trustedTimeService();
     init_CatalogEligibilityService();
+    init_mediaQualityPolicy();
     STORAGE_KEY2 = "zapitv_theatrical_evaluations_v3";
     TheatricalFilterService = class {
       constructor() {
@@ -18179,36 +19020,21 @@ var init_theatricalFilterService = __esm({
         }
       }
       /**
-       * Identifica se uma fonte ou título é gravação de sala de cinema (CAM / Telesync / HDCAM / Telecine)
+       * Identifica se uma fonte ou título é gravação de sala de cinema (CAM / Telesync / HDCAM / Telecine / Screener / Workprint)
        */
-      isCamRecording(text2) {
+      isCamRecording(text2, targetTitle) {
         if (!text2) return false;
-        const lower = text2.toLowerCase();
-        if (/\b(camrip|cam-rip|telesync|tele-?sync|hdcam|hd-ts|hdts|hdtc|hd-tc|tc|telecine|tele-?cine|dvdscr|screener)\b/i.test(lower)) {
-          return true;
-        }
-        if (/grava[çc][ãa]o de cinema|cinema rip|audio de cinema|sala de cinema/i.test(lower)) {
-          return true;
-        }
-        if (/\bcam\b/i.test(lower) && /\b(x264|x265|720p|1080p|rip|vbr|v2|cinema|sala|audio|line)\b/i.test(lower)) {
-          return true;
-        }
-        if (/\bts\b/i.test(lower) && !/\.ts(\?|\/|$)/i.test(lower) && /\b(x264|x265|rip|line|clean|hq|hd)\b/i.test(lower)) {
-          return true;
-        }
-        return false;
+        const evaluation = evaluateSourceQualityEligibility({ title: text2 }, { targetTitle });
+        return evaluation.isProhibitedCam;
       }
       /**
        * Identifica se uma fonte retornada por um add-on é na verdade um trailer, teaser ou material promocional
        */
-      isTrailerOrFakeSource(stream) {
+      isTrailerOrFakeSource(stream, targetTitle) {
         if (!stream) return { isFake: false };
-        const combined = `${stream.name || ""} ${stream.title || ""} ${stream.url || ""}`.toLowerCase();
-        if (/\b(trailer|official trailer|teaser|preview clip|promo video|behind the scenes|making of)\b/i.test(combined)) {
-          return { isFake: true, reason: "Fonte identificada como trailer/teaser promocional e n\xE3o como filme completo" };
-        }
-        if (typeof stream.duration === "number" && stream.duration > 0 && stream.duration < 300) {
-          return { isFake: true, reason: `Dura\xE7\xE3o da m\xEDdia (${stream.duration}s) \xE9 caracter\xEDstica de trailer/amostra e n\xE3o de filme completo` };
+        const evaluation = evaluateSourceQualityEligibility(stream, { targetTitle, mediaType: "movie" });
+        if (evaluation.isTrailerOrSample) {
+          return { isFake: true, reason: evaluation.reason || "Fonte identificada como trailer/teaser promocional e n\xE3o como filme completo" };
         }
         return { isFake: false };
       }
@@ -18259,9 +19085,10 @@ var init_theatricalFilterService = __esm({
        */
       isKnownUnreleasedOrTheatrical(item) {
         if (!item) return false;
-        const todayStr = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+        const trustedNow = trustedTimeService.getDate();
+        const todayStr = trustedNow.toISOString().slice(0, 10);
         return Boolean(
-          item.releaseDate && item.releaseDate > todayStr || Number(item.year) > (/* @__PURE__ */ new Date()).getFullYear()
+          item.releaseDate && item.releaseDate > todayStr || Number(item.year) > trustedNow.getFullYear()
         );
       }
       /**
@@ -20142,7 +20969,7 @@ var init_PosterRecoveryService = __esm({
           ...Array.isArray(media2.synonyms) ? media2.synonyms : []
         ].filter((t) => Boolean(t && typeof t === "string" && t.trim().length > 0));
         if (mediaTitles.length === 0) return true;
-        const clean2 = (s) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, " ").replace(/\s+/g, " ").trim();
+        const clean = (s) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, " ").replace(/\s+/g, " ").trim();
         const stopwords = /* @__PURE__ */ new Set([
           "the",
           "a",
@@ -20165,11 +20992,11 @@ var init_PosterRecoveryService = __esm({
           "arc"
         ]);
         for (const itTitle of itemTitles) {
-          const cleanIt = clean2(itTitle);
+          const cleanIt = clean(itTitle);
           if (!cleanIt) continue;
           const itWords = cleanIt.split(" ").filter((w) => w.length >= 3 && !stopwords.has(w));
           for (const medTitle of mediaTitles) {
-            const cleanMed = clean2(medTitle);
+            const cleanMed = clean(medTitle);
             if (!cleanMed) continue;
             if (cleanMed.includes(cleanIt) || cleanIt.includes(cleanMed)) {
               return true;
@@ -21156,10 +21983,10 @@ var init_canonicalIdentity = __esm({
           const parts = raw.split(/[:\-\–\—/|]/);
           if (parts.length > 1) {
             parts.forEach((p) => {
-              const clean2 = p.trim().toLowerCase();
-              const tokens = this.extractSignificantTokens(clean2);
-              if (tokens.length >= 2 && clean2.length >= 8) {
-                aliases.push(clean2);
+              const clean = p.trim().toLowerCase();
+              const tokens = this.extractSignificantTokens(clean);
+              if (tokens.length >= 2 && clean.length >= 8) {
+                aliases.push(clean);
               }
             });
           }
@@ -21789,7 +22616,7 @@ var init_sourceConfidenceEngine = __esm({
 });
 
 // src/core/selection/sourceSelectionService.ts
-var QUALITY_SCORES, selectionCache, CACHE_TTL_MS2, SourceSelectionService, sourceSelectionService;
+var QUALITY_SCORES, selectionCache, CACHE_TTL_MS2, MAX_SELECTION_CACHE_ENTRIES, SourceSelectionService, sourceSelectionService;
 var init_sourceSelectionService = __esm({
   "src/core/selection/sourceSelectionService.ts"() {
     init_audioPreferenceService();
@@ -21800,23 +22627,45 @@ var init_sourceSelectionService = __esm({
     init_sourceReadiness();
     init_deviceCapabilityDetector();
     init_sourceQualityMemory();
+    init_mediaQualityPolicy();
     QUALITY_SCORES = {
-      "4K": 50,
-      "2160p": 50,
-      "1080p": 40,
-      "720p": 30,
-      "480p": 10,
-      "HD": 25,
-      "SD": 5
+      "4K": 1200,
+      "2160p": 1200,
+      "1080p": 1e3,
+      "720p": 650,
+      "480p": 150,
+      "HD": 600,
+      "SD": 50
     };
     selectionCache = /* @__PURE__ */ new Map();
-    CACHE_TTL_MS2 = 60 * 60 * 1e3;
+    CACHE_TTL_MS2 = 3 * 60 * 1e3;
+    MAX_SELECTION_CACHE_ENTRIES = 150;
     SourceSelectionService = class {
       /**
        * Avalia individualmente um stream e calcula sua pontuação de acordo com
        * a hierarquia obrigatória do ZapiTV, onde Áudio Dublado PT-BR tem prioridade absoluta.
        */
       evaluateStream(stream, options) {
+        const identityMediaType = String(options.identity?.type || "").toLowerCase();
+        const qualityMediaType = identityMediaType === "movie" || identityMediaType === "filme" ? "movie" : identityMediaType === "anime" ? "anime" : "series";
+        const qualityEval = evaluateSourceQualityEligibility(stream, {
+          targetTitle: options.identity?.title,
+          originalTitle: options.identity?.originalTitle,
+          mediaType: options.identity ? qualityMediaType : void 0
+        });
+        if (!qualityEval.eligible) {
+          return {
+            score: -1e6,
+            priority: 6,
+            confidence: "REJECTED",
+            audioTier: "foreign",
+            subtitleFormat: "unknown",
+            audioAnalysis: { tier: "foreign", isDubbed: false, isPtBr: false, isDualAudio: false, language: "unknown", confidence: 0, reason: qualityEval.reason || "Fonte proibida pela pol\xEDtica de qualidade" },
+            subtitleAnalysis: { format: "unknown", isHardsub: false, isClean: false, isSoftsub: false, hasPtSubtitle: false, confidence: 0, details: qualityEval.reason || "Fonte proibida pela pol\xEDtica de qualidade" },
+            releaseTier: qualityEval.releaseTier,
+            explanation: `\u{1F6AB} REJEITADO (Pol\xEDtica de Qualidade/CAM): ${qualityEval.reason || qualityEval.rejectionCode}`
+          };
+        }
         let confidence = "PROVISIONAL";
         let confidenceBonus = 0;
         let confidenceExplanation = "";
@@ -21879,8 +22728,18 @@ var init_sourceSelectionService = __esm({
         let deviceCompatExplanation = "";
         const isHardVideoOrContainerIncompat = !deviceCompat.compatible && (deviceCompat.failureCategory === "SECURITY_BLOCKED" || deviceCompat.failureCategory === "TORRENT_NO_ENGINE" || deviceCompat.failureCategory === "CODEC_INCOMPATIBLE" && (deviceCompat.container === "mkv" || deviceCompat.videoCodec === "hevc" || deviceCompat.videoCodec === "av1" || deviceCompat.videoCodec === "vp9" || deviceCompat.audioCodec === "dts"));
         if (isHardVideoOrContainerIncompat) {
-          deviceCompatModifier = -12e4;
-          deviceCompatExplanation = ` \u2022 Incompat\xEDvel com dispositivo (${deviceCompat.reasons[0] || "codec/container"})`;
+          return {
+            score: -12e4,
+            priority: 6,
+            confidence,
+            audioTier: audio.tier,
+            subtitleFormat: sub.format,
+            audioAnalysis: audio,
+            subtitleAnalysis: sub,
+            codecInfo,
+            releaseTier: qualityEval.releaseTier,
+            explanation: `\u26D4 ELIMINADO (Incompat\xEDvel com dispositivo): ${deviceCompat.reasons[0] || "codec/container"}`
+          };
         }
         const providerId = stream.providerId;
         let providerBonus = 0;
@@ -21903,12 +22762,20 @@ var init_sourceSelectionService = __esm({
         let networkBonus = 0;
         let networkExplanation = "";
         const combined = `${stream.name || ""} ${stream.title || ""} ${stream.description || ""}`.toLowerCase();
-        let qualityBonus = 20;
-        for (const [qKey, qScore] of Object.entries(QUALITY_SCORES)) {
-          if (combined.includes(qKey.toLowerCase()) || stream.quality && stream.quality.toLowerCase().includes(qKey.toLowerCase())) {
-            qualityBonus = qScore;
-            break;
-          }
+        let qualityBonus = 100;
+        if (qualityEval.declaredQualityLabel && QUALITY_SCORES[qualityEval.declaredQualityLabel] !== void 0) {
+          qualityBonus = QUALITY_SCORES[qualityEval.declaredQualityLabel];
+        } else if (qualityEval.declaredResolutionHeight) {
+          if (qualityEval.declaredResolutionHeight >= 2160) qualityBonus = QUALITY_SCORES["4K"];
+          else if (qualityEval.declaredResolutionHeight >= 1080) qualityBonus = QUALITY_SCORES["1080p"];
+          else if (qualityEval.declaredResolutionHeight >= 720) qualityBonus = QUALITY_SCORES["720p"];
+          else if (qualityEval.declaredResolutionHeight >= 480) qualityBonus = QUALITY_SCORES["480p"];
+          else qualityBonus = QUALITY_SCORES["SD"];
+        }
+        if (qualityEval.sourceOrigin === "verified_digital") {
+          qualityBonus += 800;
+        } else if (qualityEval.sourceOrigin === "declared_digital") {
+          qualityBonus += 400;
         }
         if (options.preferredQuality) {
           const prefQ = options.preferredQuality.toLowerCase();
@@ -21917,14 +22784,14 @@ var init_sourceSelectionService = __esm({
           }
         }
         if (netProfile.isSlowConnection || deviceProfile.hardwareTier === "eco") {
-          if (qualityBonus >= 50) {
+          if ((qualityEval.declaredResolutionHeight || 0) >= 2160) {
             networkBonus -= netProfile.isSlowConnection ? 25e3 : 8e3;
             networkExplanation = netProfile.isSlowConnection ? " \u2022 4K evitado em rede lenta" : " \u2022 4K despriorizado em dispositivo eco";
           }
           if (stream.sourceType === "hls" || stream.url && stream.url.includes(".m3u8")) {
             networkBonus += netProfile.isSlowConnection ? 8e3 : 3e3;
             networkExplanation = " \u2022 HLS ABR Priorizado";
-          } else if (qualityBonus <= 30 && netProfile.isSlowConnection) {
+          } else if ((qualityEval.declaredResolutionHeight || 0) > 0 && (qualityEval.declaredResolutionHeight || 0) <= 720 && netProfile.isSlowConnection) {
             networkBonus += 4e3;
           }
         }
@@ -22060,10 +22927,23 @@ var init_sourceSelectionService = __esm({
         if (!streams || streams.length === 0) return [];
         const deviceKey = audioCodecService.getDeviceCacheKey();
         const effectiveCacheKey = options.cacheKey ? `${options.cacheKey}_${deviceKey}` : void 0;
-        if (effectiveCacheKey) {
+        if (effectiveCacheKey && !options.bypassCache) {
           const cached = selectionCache.get(effectiveCacheKey);
           if (cached && cached.streams.length > 0 && Date.now() - cached.timestamp < CACHE_TTL_MS2) {
-            return cached.streams;
+            const revalidated = cached.streams.filter(
+              (s) => evaluateSourceQualityEligibility(s, {
+                targetTitle: options.identity?.title,
+                originalTitle: options.identity?.originalTitle
+              }).eligible
+            );
+            if (revalidated.length > 0) {
+              return [...revalidated].sort((a, b) => {
+                const aReady = isSourcePlayableHere(a);
+                const bReady = isSourcePlayableHere(b);
+                if (aReady !== bReady) return aReady ? -1 : 1;
+                return (b._smartScore || 0) - (a._smartScore || 0);
+              });
+            }
           }
         }
         const scored = streams.map((stream) => {
@@ -22093,9 +22973,14 @@ var init_sourceSelectionService = __esm({
           _audioTier: item.evaluation.audioTier,
           _subtitleFormat: item.evaluation.subtitleFormat,
           _codecInfo: item.evaluation.codecInfo,
+          _releaseTier: item.evaluation.releaseTier,
           _scoreExplanation: item.evaluation.explanation
         }));
         if (effectiveCacheKey && rankedStreams.length > 0) {
+          if (selectionCache.size >= MAX_SELECTION_CACHE_ENTRIES) {
+            const oldestKey = selectionCache.keys().next().value;
+            if (oldestKey) selectionCache.delete(oldestKey);
+          }
           selectionCache.set(effectiveCacheKey, {
             streams: rankedStreams,
             timestamp: Date.now()
@@ -22751,8 +23636,8 @@ var init_searchService = __esm({
               }
               break;
           }
-          const clean2 = bannedContentRegistry.filterCleanItems(rawResults).filter((it) => !adultContentService.isAdultContent(it));
-          const eligible = catalogEligibilityService.filterEligibleItemsSync(clean2);
+          const clean = bannedContentRegistry.filterCleanItems(rawResults).filter((it) => !adultContentService.isAdultContent(it));
+          const eligible = catalogEligibilityService.filterEligibleItemsSync(clean);
           this.cache.set(cacheKey, { timestamp: now, items: eligible });
           return eligible.slice(0, limit);
         } catch (e) {
@@ -23095,7 +23980,11 @@ var init_AutoReleaseService = __esm({
               originalTitle: candidate.originalTitle,
               year: candidate.year
             });
-            const cleanStreams = streams;
+            const cleanStreams = streams.filter((s) => {
+              const isCam = CamBlockerEngine.isCamStream(s, candidate);
+              if (isCam) result.camSourcesBlocked++;
+              return !isCam;
+            });
             if (cleanStreams.length > 0) {
               const hasPtBr = cleanStreams.some((s) => audioPreferenceService.analyzeAudio(s).isPtBr || s.isPtBr);
               if (hasPtBr) {
@@ -23428,7 +24317,11 @@ var init_AutoReleaseService = __esm({
             pending.type === "FILME" /* MOVIE */ ? "movie" : pending.type === "ANIME" /* ANIME */ ? "anime" : "series",
             { id: pending.id, imdbId: pending.imdbId, tmdbId: pending.tmdbId, title: pending.title }
           );
-          const cleanStreams = pending.type === "FILME" /* MOVIE */ ? streams : streams.filter((s) => !CamBlockerEngine.isCamStream(s));
+          const cleanStreams = streams.filter((s) => {
+            const isCam = CamBlockerEngine.isCamStream(s);
+            if (isCam) result.camSourcesBlocked++;
+            return !isCam;
+          });
           if (cleanStreams.length > 0) {
             let metadata = null;
             try {
@@ -23661,10 +24554,20 @@ var init_schema = __esm({
       averageStartupMs: integer("average_startup_ms"),
       status: text("status").notNull().default("provisional"),
       expiresAt: integer("expires_at").notNull(),
-      updatedAt: integer("updated_at").notNull()
+      updatedAt: integer("updated_at").notNull(),
+      refVersion: integer("ref_version").notNull().default(1),
+      sourceFingerprint: text("source_fingerprint"),
+      releaseTier: text("release_tier").notNull().default("unknown"),
+      observedHeight: integer("observed_height"),
+      observedDurationSec: integer("observed_duration_sec"),
+      observedCodec: text("observed_codec"),
+      consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+      lastFailureCategory: text("last_failure_category"),
+      qualityVerified: integer("quality_verified").notNull().default(0)
     }, (table) => [
       primaryKey({ columns: [table.canonicalId, table.mediaType, table.season, table.episode, table.providerId, table.sourceRef] }),
-      index("source_reliability_lookup_idx").on(table.canonicalId, table.mediaType, table.season, table.episode, table.expiresAt)
+      index("source_reliability_lookup_idx").on(table.canonicalId, table.mediaType, table.season, table.episode, table.expiresAt),
+      index("source_reliability_v2_lookup_idx").on(table.canonicalId, table.mediaType, table.season, table.episode, table.refVersion, table.expiresAt)
     ]);
     sourceEvidenceTickets = sqliteTable("source_evidence_tickets", {
       id: text("id").primaryKey(),
@@ -23676,7 +24579,11 @@ var init_schema = __esm({
       sourceRef: text("source_ref").notNull(),
       format: text("format").notNull(),
       issuedAt: integer("issued_at").notNull(),
-      outcome: text("outcome")
+      outcome: text("outcome"),
+      refVersion: integer("ref_version").notNull().default(1),
+      sourceFingerprint: text("source_fingerprint"),
+      releaseTier: text("release_tier"),
+      declaredQuality: text("declared_quality")
     }, (table) => [index("source_evidence_tickets_issued_idx").on(table.issuedAt)]);
     watchpartyRooms = sqliteTable("watchparty_rooms", {
       roomId: text("room_id").primaryKey(),
@@ -30465,8 +31372,20 @@ import { Router } from "express";
 
 // src/server/database/sourceMemory.ts
 init_schema();
+init_mediaQualityPolicy();
 import { randomUUID } from "node:crypto";
 import { and as and5, desc, eq as eq5, gt as gt2, isNull as isNull2, lt, sql } from "drizzle-orm";
+var ALLOWED_FORMATS = /* @__PURE__ */ new Set(["hls", "mp4", "dash", "webm", "m3u8", "mkv", "direct", "unknown"]);
+var ALLOWED_RELEASE_TIERS = /* @__PURE__ */ new Set(["uhd_digital", "fhd_digital", "hd_digital", "sd_digital", "unverified", "unknown"]);
+var NON_PUNITIVE_FAILURE_CATEGORIES = /* @__PURE__ */ new Set([
+  "EXPIRED_REFERENCE",
+  "HTTP_AUTH",
+  "HTTP_RATE_LIMITED",
+  "TIMEOUT",
+  "TRANSIENT_NETWORK",
+  "USER_CANCELLED"
+]);
+var TICKET_TTL_MS = 15 * 60 * 1e3;
 var permittedProviders = /* @__PURE__ */ new Set([
   "zapitv-show-subtitle-pt-br",
   "zapitv-mico-leao-dublado",
@@ -30492,6 +31411,16 @@ var permittedProviders = /* @__PURE__ */ new Set([
   "zapitv-series",
   "zapitv-catalog"
 ]);
+function isProhibitedSourceRef(sourceRef, releaseTier) {
+  if (releaseTier === "cam_blocked" || releaseTier === "cam_suspect") return true;
+  const parts = String(sourceRef || "").split("|");
+  const qualityCheck = evaluateSourceQualityEligibility({
+    name: parts[0] || "",
+    title: parts[1] || "",
+    quality: parts[3] || ""
+  });
+  return !qualityCheck.eligible;
+}
 function validSourceIdentity(value) {
   if (!value || !["movie", "series", "anime"].includes(value.mediaType) || !Number.isInteger(value.season) || !Number.isInteger(value.episode) || value.season < 0 || value.season > 99 || value.episode < 0 || value.episode > 999 || typeof value.canonicalId !== "string" || value.canonicalId.length > 160) return false;
   const match = value.canonicalId.match(/^(movie|series|anime):(imdb|tmdb|anilist|local):([a-z0-9._-]+)(?::s(\d{2,3}):e(\d{2,3}))?$/);
@@ -30502,23 +31431,100 @@ function validSourceIdentity(value) {
 function validSourceDescriptor(value) {
   if (!validSourceIdentity(value)) return false;
   const descriptor = value;
-  return permittedProviders.has(descriptor.providerId) && typeof descriptor.sourceRef === "string" && descriptor.sourceRef.length >= 4 && descriptor.sourceRef.length <= 450 && descriptor.sourceRef.split("|").length === 4 && !/https?:\/\/|(?:token|auth|signature)\s*[:=]/i.test(descriptor.sourceRef) && ["hls", "mp4", "dash", "webm"].includes(descriptor.format);
+  const hasSecret = /https?:\/\/|(?:token|auth|signature|cookie|session|jwt|bearer)\s*[:=]/i.test(
+    `${descriptor.sourceRef || ""} ${descriptor.sourceFingerprint || ""}`
+  );
+  if (hasSecret) return false;
+  if (descriptor.sourceFingerprint !== void 0 && (typeof descriptor.sourceFingerprint !== "string" || descriptor.sourceFingerprint.length > 80 || !/^[a-z0-9:_-]+$/i.test(descriptor.sourceFingerprint))) return false;
+  if (descriptor.releaseTier !== void 0 && !ALLOWED_RELEASE_TIERS.has(descriptor.releaseTier)) return false;
+  if (isProhibitedSourceRef(descriptor.sourceRef, descriptor.releaseTier)) return false;
+  return permittedProviders.has(descriptor.providerId) && typeof descriptor.sourceRef === "string" && descriptor.sourceRef.length >= 4 && descriptor.sourceRef.length <= 450 && descriptor.sourceRef.split("|").length === 4 && ALLOWED_FORMATS.has(descriptor.format);
 }
 function reliabilityScore(row, now = Date.now()) {
   if (row.successes < 1 || row.expiresAt <= now || !row.lastSuccessAt) return 0;
+  if (isProhibitedSourceRef(row.sourceRef, row.releaseTier)) return 0;
   const failures = row.startupFailures + row.playbackFailures * 1.5;
   const successRate = row.successes / (row.successes + failures + 2);
   const ageDays = Math.max(0, now - row.lastSuccessAt) / 864e5;
   const freshness = Math.pow(0.5, ageDays / 7);
   const progressiveTrust = Math.min(1, 0.25 + row.successes * 0.075);
-  const recentFailurePenalty = row.lastFailureAt && now - row.lastFailureAt < 864e5 ? 0.45 : 1;
+  const isNonPunitiveFailure = Boolean(row.lastFailureCategory && NON_PUNITIVE_FAILURE_CATEGORIES.has(row.lastFailureCategory));
+  const recentFailurePenalty = !isNonPunitiveFailure && row.lastFailureAt && now - row.lastFailureAt < 864e5 ? 0.45 : 1;
   const speed = row.averageStartupMs ? Math.max(0, 12 - row.averageStartupMs / 1e3) : 0;
   const language = row.audioLanguage === "pt-BR" ? 12 : 0;
-  const quality = row.quality === "4K" ? 4 : row.quality === "1080p" ? 3 : 0;
-  return Math.max(0, Math.round((100 * successRate * freshness * progressiveTrust * recentFailurePenalty + speed + language + quality) * 10) / 10);
+  const quality = row.quality === "4K" ? 6 : row.quality === "1080p" ? 5 : row.quality === "720p" ? 2 : 0;
+  const verifiedBonus = row.qualityVerified === 1 ? 6 : 0;
+  return Math.max(0, Math.round((100 * successRate * freshness * progressiveTrust * recentFailurePenalty + speed + language + quality + verifiedBonus) * 10) / 10);
+}
+var v2SchemaCache = /* @__PURE__ */ new WeakMap();
+async function hasSourceMemoryV2Schema(connection) {
+  const cached = v2SchemaCache.get(connection);
+  if (cached !== void 0) return cached;
+  try {
+    const info = await connection.client.execute('PRAGMA table_info("source_reliability")');
+    const cols = new Set(info.rows.map((r) => String(r.name)));
+    const ready = cols.has("ref_version") && cols.has("source_fingerprint") && cols.has("release_tier") && cols.has("quality_verified");
+    v2SchemaCache.set(connection, ready);
+    return ready;
+  } catch {
+    return false;
+  }
 }
 async function listRememberedSources(connection, identity) {
   const now = Date.now();
+  const v2 = await hasSourceMemoryV2Schema(connection);
+  if (!v2) {
+    const legacy = await connection.client.execute({
+      sql: `SELECT provider_id, source_ref, audio_language, quality, successes, startup_failures, playback_failures, last_success_at, last_failure_at, average_startup_ms, expires_at
+            FROM source_reliability
+            WHERE canonical_id = ? AND media_type = ? AND season = ? AND episode = ? AND expires_at > ? AND successes > 0
+            ORDER BY last_success_at DESC LIMIT 30`,
+      args: [identity.canonicalId, identity.mediaType, identity.season, identity.episode, now]
+    });
+    return legacy.rows.filter((r) => !isProhibitedSourceRef(String(r.source_ref || ""), null)).map((r) => ({
+      providerId: String(r.provider_id),
+      sourceRef: String(r.source_ref),
+      sourceFingerprint: null,
+      releaseTier: "unknown",
+      observedHeight: null,
+      observedDurationSec: null,
+      observedCodec: null,
+      qualityVerified: false,
+      refVersion: 1,
+      audioLanguage: r.audio_language ? String(r.audio_language) : null,
+      quality: r.quality ? String(r.quality) : null,
+      trusted: Number(r.successes || 0) >= 3,
+      score: reliabilityScore({
+        canonicalId: identity.canonicalId,
+        mediaType: identity.mediaType,
+        season: identity.season,
+        episode: identity.episode,
+        providerId: String(r.provider_id),
+        sourceRef: String(r.source_ref),
+        format: "mp4",
+        audioLanguage: r.audio_language ? String(r.audio_language) : null,
+        quality: r.quality ? String(r.quality) : null,
+        successes: Number(r.successes || 0),
+        startupFailures: Number(r.startup_failures || 0),
+        playbackFailures: Number(r.playback_failures || 0),
+        lastSuccessAt: r.last_success_at ? Number(r.last_success_at) : null,
+        lastFailureAt: r.last_failure_at ? Number(r.last_failure_at) : null,
+        averageStartupMs: r.average_startup_ms ? Number(r.average_startup_ms) : null,
+        status: "healthy",
+        expiresAt: Number(r.expires_at || 0),
+        updatedAt: now,
+        refVersion: 1,
+        sourceFingerprint: null,
+        releaseTier: "unknown",
+        observedHeight: null,
+        observedDurationSec: null,
+        observedCodec: null,
+        consecutiveFailures: 0,
+        lastFailureCategory: null,
+        qualityVerified: 0
+      }, now)
+    })).filter((row) => row.score > 0).sort((a, b) => b.score - a.score).slice(0, 8);
+  }
   const rows = await connection.db.select().from(sourceReliability).where(and5(
     eq5(sourceReliability.canonicalId, identity.canonicalId),
     eq5(sourceReliability.mediaType, identity.mediaType),
@@ -30527,20 +31533,55 @@ async function listRememberedSources(connection, identity) {
     gt2(sourceReliability.expiresAt, now),
     gt2(sourceReliability.successes, 0)
   )).orderBy(desc(sourceReliability.lastSuccessAt)).limit(30);
-  return rows.map((row) => ({
+  const eligibleRows = rows.filter((row) => !isProhibitedSourceRef(row.sourceRef, row.releaseTier)).map((row) => ({
     providerId: row.providerId,
     sourceRef: row.sourceRef,
+    sourceFingerprint: row.sourceFingerprint || null,
+    releaseTier: row.releaseTier || "unknown",
+    observedHeight: row.observedHeight ?? null,
+    observedDurationSec: row.observedDurationSec ?? null,
+    observedCodec: row.observedCodec || null,
+    qualityVerified: row.qualityVerified === 1,
+    refVersion: row.refVersion ?? 1,
     audioLanguage: row.audioLanguage,
     quality: row.quality,
-    trusted: row.successes >= 3,
+    trusted: row.successes >= 3 || row.qualityVerified === 1,
     score: reliabilityScore(row, now)
-  })).filter((row) => row.score > 0).sort((a, b) => b.score - a.score).slice(0, 8);
+  })).filter((row) => row.score > 0);
+  const hasV2 = eligibleRows.some((r) => r.refVersion >= 2);
+  const filtered = hasV2 ? eligibleRows.filter((r) => r.refVersion >= 2) : eligibleRows;
+  return filtered.sort((a, b) => b.score - a.score).slice(0, 8);
 }
 var ticketInsertions = 0;
 async function issueSourceTicket(connection, descriptor) {
   const now = Date.now();
   const ticket = randomUUID();
-  await connection.db.insert(sourceEvidenceTickets).values({ ...descriptor, id: ticket, issuedAt: now, outcome: null });
+  const normalizedFormat = descriptor.format === "m3u8" ? "hls" : descriptor.format === "direct" ? "mp4" : descriptor.format;
+  const v2 = await hasSourceMemoryV2Schema(connection);
+  if (!v2) {
+    await connection.client.execute({
+      sql: `INSERT INTO source_evidence_tickets (id, canonical_id, media_type, season, episode, provider_id, source_ref, format, issued_at, outcome)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      args: [ticket, descriptor.canonicalId, descriptor.mediaType, descriptor.season, descriptor.episode, descriptor.providerId, descriptor.sourceRef, normalizedFormat, now]
+    });
+  } else {
+    await connection.db.insert(sourceEvidenceTickets).values({
+      canonicalId: descriptor.canonicalId,
+      mediaType: descriptor.mediaType,
+      season: descriptor.season,
+      episode: descriptor.episode,
+      providerId: descriptor.providerId,
+      sourceRef: descriptor.sourceRef,
+      format: normalizedFormat,
+      refVersion: descriptor.refVersion && descriptor.refVersion >= 2 ? 2 : descriptor.sourceFingerprint ? 2 : 1,
+      sourceFingerprint: descriptor.sourceFingerprint || null,
+      releaseTier: descriptor.releaseTier || "unknown",
+      declaredQuality: descriptor.declaredQuality ? String(descriptor.declaredQuality).slice(0, 16) : null,
+      id: ticket,
+      issuedAt: now,
+      outcome: null
+    });
+  }
   if (++ticketInsertions % 50 === 0) {
     connection.db.delete(sourceEvidenceTickets).where(lt(sourceEvidenceTickets.issuedAt, now - 864e5)).catch(() => {
     });
@@ -30557,18 +31598,84 @@ function recordSourceEvidence(connection, ticketId, outcome, detail) {
 }
 async function recordSourceEvidenceTransaction(connection, ticketId, outcome, detail) {
   const now = Date.now();
+  const v2 = await hasSourceMemoryV2Schema(connection);
+  if (!v2) {
+    const ticketRes = await connection.client.execute({
+      sql: `SELECT id, canonical_id, media_type, season, episode, provider_id, source_ref, format, issued_at
+            FROM source_evidence_tickets
+            WHERE id = ? AND outcome IS NULL AND issued_at > ? LIMIT 1`,
+      args: [ticketId, now - TICKET_TTL_MS]
+    });
+    const row = ticketRes.rows[0];
+    if (!row || outcome === "success" && now - Number(row.issued_at || 0) < 5e3) return "invalid";
+    if (isProhibitedSourceRef(String(row.source_ref || ""), detail.releaseTier)) return "invalid";
+    const claimRes = await connection.client.execute({
+      sql: `UPDATE source_evidence_tickets SET outcome = ? WHERE id = ? AND outcome IS NULL`,
+      args: [outcome, ticketId]
+    });
+    if ((claimRes.rowsAffected || 0) !== 1) return "invalid";
+    const failureCategory = typeof detail.failureCategory === "string" && /^[A-Z0-9_]{2,40}$/.test(detail.failureCategory) ? detail.failureCategory : null;
+    if (outcome !== "success" && failureCategory && NON_PUNITIVE_FAILURE_CATEGORIES.has(failureCategory)) {
+      return "recorded";
+    }
+    const startupMs = Number.isFinite(detail.startupMs) && detail.startupMs >= 0 && detail.startupMs <= 6e4 ? Math.round(detail.startupMs) : null;
+    const audioLanguage = ["pt-BR", "en", "ja", "es"].includes(detail.audioLanguage || "") ? detail.audioLanguage : null;
+    const quality = ["4K", "1080p", "720p", "480p", "HD", "SD"].includes(detail.quality || "") ? detail.quality : null;
+    const isSuccess = outcome === "success";
+    await connection.client.execute({
+      sql: `INSERT INTO source_reliability (canonical_id, media_type, season, episode, provider_id, source_ref, format, audio_language, quality, successes, startup_failures, playback_failures, last_success_at, last_failure_at, average_startup_ms, status, expires_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (canonical_id, media_type, season, episode, provider_id, source_ref) DO UPDATE SET
+              successes = successes + excluded.successes,
+              startup_failures = startup_failures + excluded.startup_failures,
+              playback_failures = playback_failures + excluded.playback_failures,
+              last_success_at = COALESCE(excluded.last_success_at, last_success_at),
+              last_failure_at = COALESCE(excluded.last_failure_at, last_failure_at),
+              audio_language = COALESCE(excluded.audio_language, audio_language),
+              quality = COALESCE(excluded.quality, quality),
+              status = CASE WHEN excluded.successes > 0 THEN 'healthy' ELSE 'degraded' END,
+              expires_at = excluded.expires_at,
+              updated_at = excluded.updated_at`,
+      args: [
+        String(row.canonical_id),
+        String(row.media_type),
+        Number(row.season),
+        Number(row.episode),
+        String(row.provider_id),
+        String(row.source_ref),
+        String(row.format),
+        isSuccess ? audioLanguage : null,
+        isSuccess ? quality : null,
+        isSuccess ? 1 : 0,
+        outcome === "startup_failure" ? 1 : 0,
+        outcome === "playback_failure" ? 1 : 0,
+        isSuccess ? now : null,
+        isSuccess ? null : now,
+        isSuccess ? startupMs : null,
+        isSuccess ? "provisional" : "degraded",
+        now + (isSuccess ? 7 : 1) * 864e5,
+        now
+      ]
+    });
+    return "recorded";
+  }
   return connection.db.transaction(async (tx) => {
     const [ticket] = await tx.select().from(sourceEvidenceTickets).where(and5(
       eq5(sourceEvidenceTickets.id, ticketId),
       isNull2(sourceEvidenceTickets.outcome),
-      gt2(sourceEvidenceTickets.issuedAt, now - 12e4)
+      gt2(sourceEvidenceTickets.issuedAt, now - TICKET_TTL_MS)
     )).limit(1);
     if (!ticket || outcome === "success" && now - ticket.issuedAt < 5e3) return "invalid";
+    if (isProhibitedSourceRef(ticket.sourceRef, detail.releaseTier || ticket.releaseTier)) return "invalid";
     const claimed = await tx.update(sourceEvidenceTickets).set({ outcome }).where(and5(
       eq5(sourceEvidenceTickets.id, ticketId),
       isNull2(sourceEvidenceTickets.outcome)
     )).returning({ id: sourceEvidenceTickets.id });
     if (claimed.length !== 1) return "invalid";
+    const failureCategory = typeof detail.failureCategory === "string" && /^[A-Z0-9_]{2,40}$/.test(detail.failureCategory) ? detail.failureCategory : null;
+    if (outcome !== "success" && failureCategory && NON_PUNITIVE_FAILURE_CATEGORIES.has(failureCategory)) {
+      return "recorded";
+    }
     const identity = {
       canonicalId: ticket.canonicalId,
       mediaType: ticket.mediaType,
@@ -30580,7 +31687,12 @@ async function recordSourceEvidenceTransaction(connection, ticketId, outcome, de
     const startupMs = Number.isFinite(detail.startupMs) && detail.startupMs >= 0 && detail.startupMs <= 6e4 ? Math.round(detail.startupMs) : null;
     const audioLanguage = ["pt-BR", "en", "ja", "es"].includes(detail.audioLanguage || "") ? detail.audioLanguage : null;
     const quality = ["4K", "1080p", "720p", "480p", "HD", "SD"].includes(detail.quality || "") ? detail.quality : null;
+    const observedHeight = Number.isFinite(detail.observedHeight) && detail.observedHeight >= 144 && detail.observedHeight <= 4320 ? Math.round(detail.observedHeight) : null;
+    const observedDurationSec = Number.isFinite(detail.observedDurationSec) && detail.observedDurationSec >= 30 && detail.observedDurationSec <= 43200 ? Math.round(detail.observedDurationSec) : null;
+    const observedCodec = typeof detail.observedCodec === "string" && /^[a-z0-9:._-]{2,40}$/i.test(detail.observedCodec) ? detail.observedCodec.toLowerCase() : null;
+    const releaseTier = detail.releaseTier && ALLOWED_RELEASE_TIERS.has(detail.releaseTier) ? detail.releaseTier : ticket.releaseTier && ALLOWED_RELEASE_TIERS.has(ticket.releaseTier) ? ticket.releaseTier : "unknown";
     const isSuccess = outcome === "success";
+    const qualityVerified = isSuccess && observedHeight !== null && observedHeight >= 720 ? 1 : 0;
     await tx.insert(sourceReliability).values({
       ...identity,
       format: ticket.format,
@@ -30594,7 +31706,16 @@ async function recordSourceEvidenceTransaction(connection, ticketId, outcome, de
       averageStartupMs: isSuccess ? startupMs : null,
       status: isSuccess ? "provisional" : "degraded",
       expiresAt: now + (isSuccess ? 7 : 1) * 864e5,
-      updatedAt: now
+      updatedAt: now,
+      refVersion: ticket.refVersion ?? 1,
+      sourceFingerprint: ticket.sourceFingerprint || null,
+      releaseTier,
+      observedHeight: isSuccess ? observedHeight : null,
+      observedDurationSec: isSuccess ? observedDurationSec : null,
+      observedCodec: isSuccess ? observedCodec : null,
+      consecutiveFailures: isSuccess ? 0 : 1,
+      lastFailureCategory: isSuccess ? null : failureCategory,
+      qualityVerified
     }).onConflictDoUpdate({
       target: [
         sourceReliability.canonicalId,
@@ -30615,7 +31736,16 @@ async function recordSourceEvidenceTransaction(connection, ticketId, outcome, de
         averageStartupMs: isSuccess && startupMs !== null ? sql`CASE WHEN ${sourceReliability.averageStartupMs} IS NULL THEN ${startupMs} ELSE CAST((${sourceReliability.averageStartupMs} * ${sourceReliability.successes} + ${startupMs}) / (${sourceReliability.successes} + 1) AS INTEGER) END` : sql`${sourceReliability.averageStartupMs}`,
         status: isSuccess ? sql`CASE WHEN ${sourceReliability.successes} >= 1 THEN 'healthy' ELSE 'provisional' END` : "degraded",
         expiresAt: now + (isSuccess ? 7 : 1) * 864e5,
-        updatedAt: now
+        updatedAt: now,
+        refVersion: sql`MAX(${sourceReliability.refVersion}, ${ticket.refVersion ?? 1})`,
+        sourceFingerprint: ticket.sourceFingerprint ? ticket.sourceFingerprint : sql`${sourceReliability.sourceFingerprint}`,
+        releaseTier: releaseTier !== "unknown" ? releaseTier : sql`${sourceReliability.releaseTier}`,
+        observedHeight: isSuccess && observedHeight !== null ? observedHeight : sql`${sourceReliability.observedHeight}`,
+        observedDurationSec: isSuccess && observedDurationSec !== null ? observedDurationSec : sql`${sourceReliability.observedDurationSec}`,
+        observedCodec: isSuccess && observedCodec ? observedCodec : sql`${sourceReliability.observedCodec}`,
+        consecutiveFailures: isSuccess ? 0 : sql`${sourceReliability.consecutiveFailures} + 1`,
+        lastFailureCategory: isSuccess ? null : failureCategory,
+        qualityVerified: isSuccess && qualityVerified === 1 ? 1 : sql`${sourceReliability.qualityVerified}`
       }
     });
     return "recorded";
@@ -30740,7 +31870,9 @@ function inspectEmbedUpstreamHtml(html) {
     /p[áa]gina\s+n[ãa]o\s+encontrada/i,
     /just a moment\.\.\./i,
     /cf-browser-verification|challenge-platform/i,
-    /conteudo\s+indispon[ií]vel|conte[úu]do\s+n[ãa]o\s+encontrado/i
+    /conteudo\s+indispon[ií]vel|conte[úu]do\s+n[ãa]o\s+encontrado/i,
+    /\b(?:hdcam|camrip|telesync|hdts|hdtc|telecine|dvdscr|workprint|gravado\s+no\s+cinema)\b/i,
+    /\b(?:1xbet|1x-bet|onexbet|1xslot)\b/i
   ];
   if (decoyOrErrorPatterns.some((re) => re.test(trimmed))) {
     return { compatible: false, reason: "UPSTREAM_DECOY_OR_UNAVAILABLE" };
@@ -30929,12 +32061,32 @@ databaseRouter.post("/source-memory/tickets", async (req, res) => {
 });
 databaseRouter.post("/source-memory/evidence", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  const { ticket, outcome, startupMs, audioLanguage, quality } = req.body || {};
-  if (typeof ticket !== "string" || ticket.length !== 36 || !["success", "startup_failure", "playback_failure"].includes(outcome) || JSON.stringify(req.body).length > 1e3) return res.status(400).json({ error: "Evid\xEAncia inv\xE1lida." });
+  const {
+    ticket,
+    outcome,
+    startupMs,
+    audioLanguage,
+    quality,
+    observedHeight,
+    observedDurationSec,
+    observedCodec,
+    releaseTier,
+    failureCategory
+  } = req.body || {};
+  if (typeof ticket !== "string" || ticket.length !== 36 || !["success", "startup_failure", "playback_failure"].includes(outcome) || JSON.stringify(req.body).length > 1400) return res.status(400).json({ error: "Evid\xEAncia inv\xE1lida." });
   const connection = getDatabase();
   if (!connection) return res.status(503).json({ error: "Banco indispon\xEDvel." });
   try {
-    const result = await recordSourceEvidence(connection, ticket, outcome, { startupMs, audioLanguage, quality });
+    const result = await recordSourceEvidence(connection, ticket, outcome, {
+      startupMs,
+      audioLanguage,
+      quality,
+      observedHeight,
+      observedDurationSec,
+      observedCodec,
+      releaseTier,
+      failureCategory
+    });
     return result === "recorded" ? res.json({ recorded: true }) : res.status(409).json({ error: "Evid\xEAncia expirada ou j\xE1 registrada." });
   } catch {
     return res.status(503).json({ error: "N\xE3o foi poss\xEDvel registrar a evid\xEAncia." });
@@ -32170,7 +33322,7 @@ async function setAuthPolicy(db, mandatoryAuth, actorUid = "admin", expectedVers
 // src/server/auth/routes.ts
 init_adminAccess();
 var authRouter = express.Router();
-var EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+var EMAIL_REGEX2 = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 var isProduction = process.env.NODE_ENV === "production";
 authRouter.use(requireCsrfProtection);
 authRouter.post("/forgot-password", async (req, res) => {
@@ -32205,7 +33357,7 @@ authRouter.post("/register", async (req, res) => {
       return res.status(400).json({ error: "O nome deve conter entre 2 e 100 caracteres." });
     }
     const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
-    if (!cleanEmail || !EMAIL_REGEX.test(cleanEmail) || cleanEmail.length > 255) {
+    if (!cleanEmail || !EMAIL_REGEX2.test(cleanEmail) || cleanEmail.length > 255) {
       return res.status(400).json({ error: "Informe um endere\xE7o de e-mail v\xE1lido." });
     }
     if (typeof password !== "string" || password.length < 8 || password.length > 128) {
@@ -85475,6 +86627,7 @@ var EpgSyncService = class _EpgSyncService {
 var epgSyncService = EpgSyncService.getInstance();
 
 // server.ts
+init_mediaQualityPolicy();
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path6.dirname(__filename);
 async function checkStremioEngineStatus() {
@@ -85850,16 +87003,23 @@ function createApp() {
           const data = await response2.json();
           if (data && Array.isArray(data.streams)) {
             upstreamStreams = data.streams.filter((s) => {
+              if (!evaluateSourceQualityEligibility(s).eligible) return false;
               const text2 = `${s.name || ""} ${s.title || ""}`.toLowerCase();
-              return text2.includes("dublado") || text2.includes("dual") || text2.includes("micolea") || text2.includes("pt-br");
-            }).map((s) => ({
-              ...s,
-              name: `\u{1F50A} Mico-Le\xE3o Dublado
-${s.name?.split("\n")[1] || "1080p"}`,
-              isPtBr: true,
-              isDubbed: true,
-              providerName: "Mico-Le\xE3o Dublado"
-            }));
+              const isSubOnly = /\b(legendado|leg\b|hardsub|softsub|subtitled|multi[-\s]?sub)\b/i.test(text2);
+              const hasExplicitPtBrDub = /\b(dublado|dublagem|áudio\s*pt[-_]?br|audio\s*pt[-_]?br|dub\s*pt[-_]?br)\b/i.test(text2) || /dual/i.test(text2) && /\b(pt[-_]?br|portugu[eê]s|dublado)\b/i.test(text2);
+              return hasExplicitPtBrDub && !isSubOnly;
+            }).map((s) => {
+              const text2 = `${s.name || ""} ${s.title || ""}`.toLowerCase();
+              const isConfirmedDub = /\b(dublado|dublagem|áudio\s*pt[-_]?br|audio\s*pt[-_]?br)\b/i.test(text2);
+              return {
+                ...s,
+                name: `\u{1F50A} Mico-Le\xE3o Dublado
+${s.name?.split("\n")[1] || ""}`.trim(),
+                isPtBr: isConfirmedDub,
+                isDubbed: isConfirmedDub,
+                providerName: "Mico-Le\xE3o Dublado"
+              };
+            });
           }
         }
       } catch {
@@ -85882,6 +87042,8 @@ ${s.name?.split("\n")[1] || "1080p"}`,
     });
   });
   const showSubtitleStreamCache = /* @__PURE__ */ new Map();
+  const SHOW_SUBTITLE_CACHE_TTL_MS = 10 * 60 * 1e3;
+  const SHOW_SUBTITLE_MAX_STALE_MS = 15 * 60 * 1e3;
   app2.get(["/api/stremio/show-subtitle-pt-br/stream/:type/:id.json", "/api/stremio/show-subtitle-pt-br/stream/:type/:id"], async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     const rawId = String(req.params.id).replace(/\.json$/, "");
@@ -85889,8 +87051,11 @@ ${s.name?.split("\n")[1] || "1080p"}`,
     const cacheKey = `${type}:${rawId}`;
     const now = Date.now();
     const cached = showSubtitleStreamCache.get(cacheKey);
-    if (cached && now - cached.timestamp < 60 * 60 * 1e3 && cached.streams.length > 0) {
-      return res.json({ streams: cached.streams });
+    if (cached && now - cached.timestamp < SHOW_SUBTITLE_CACHE_TTL_MS && cached.streams.length > 0) {
+      const cleanCached = cached.streams.filter((s) => evaluateSourceQualityEligibility(s).eligible);
+      if (cleanCached.length > 0) {
+        return res.json({ streams: cleanCached });
+      }
     }
     const hasPtSubPromise = checkOpenSubtitlesPtBr(type, rawId);
     const fetchUpstreamPromise = (async () => {
@@ -85920,7 +87085,7 @@ ${s.name?.split("\n")[1] || "1080p"}`,
       hasPtSubPromise,
       fetchUpstreamPromise
     ]);
-    const enriched = rawStreams.filter(isSafeLegitStream).map((s) => {
+    const enriched = rawStreams.filter(isSafeLegitStream).filter((s) => evaluateSourceQualityEligibility(s).eligible).map((s) => {
       const classification = classifyStream(s, hasPtSub);
       return {
         ...s,
@@ -85936,11 +87101,18 @@ ${s.name?.split("\n")[1] || "1080p"}`,
     });
     const sorted = sortStreamsByPtBrPriority(enriched, { preferDubbed: true, allowSubtitled: true, excludeYouTube: true });
     if (sorted.length > 0) {
+      if (showSubtitleStreamCache.size >= 256) {
+        const oldest = showSubtitleStreamCache.keys().next().value;
+        if (oldest) showSubtitleStreamCache.delete(oldest);
+      }
       showSubtitleStreamCache.set(cacheKey, { streams: sorted, timestamp: now });
       return res.json({ streams: sorted });
     }
-    if (cached && cached.streams.length > 0) {
-      return res.json({ streams: cached.streams });
+    if (cached && cached.streams.length > 0 && now - cached.timestamp < SHOW_SUBTITLE_MAX_STALE_MS) {
+      const cleanCached = cached.streams.filter((s) => evaluateSourceQualityEligibility(s).eligible);
+      if (cleanCached.length > 0) {
+        return res.json({ streams: cleanCached });
+      }
     }
     res.json({ streams: sorted });
   });
@@ -86615,7 +87787,9 @@ ${s.name?.split("\n")[1] || "1080p"}`,
           finalUrl,
           reason: `Erro HTTP ${status} retornado pelo servidor (${failureCategory})`
         };
-        cacheStreamValidation(cacheKey, result2);
+        if (status === 404 || status === 410 || status === 415) {
+          cacheStreamValidation(cacheKey, result2);
+        }
         return res.json(result2);
       }
       const buffer = await response2.arrayBuffer();

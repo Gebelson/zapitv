@@ -222,7 +222,8 @@ async function runApothecaryDiariesRegressionSuite() {
   console.log('[2] Validando bloqueio estrito de episódios futuros e Cour 2 (Abril/2027)...');
   const s3AiredFromTmdb = episodeAvailabilityService.filterAiredEpisodes(normalized.episodesBySeason[3], {
     seriesYear: 2023,
-    totalEpisodesCount: normalized.episodesBySeason[3].length
+    totalEpisodesCount: normalized.episodesBySeason[3].length,
+    referenceDate: refNow
   });
   assert.strictEqual(s3AiredFromTmdb.length, 9, 'Em 02/12/2026, T3 deve exibir somente os 9 episódios já exibidos (E01..E09)');
   assert.deepStrictEqual(s3AiredFromTmdb.map(e => e.number), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -238,22 +239,23 @@ async function runApothecaryDiariesRegressionSuite() {
   assert.strictEqual(cineNorm.episodesBySeason[0], undefined, 'Cinemeta Season 0 Specials deve ser excluído');
   const s3AiredFromCine = episodeAvailabilityService.filterAiredEpisodes(cineNorm.episodesBySeason[3], {
     seriesYear: 2023,
-    totalEpisodesCount: cineNorm.episodesBySeason[3].length
+    totalEpisodesCount: cineNorm.episodesBySeason[3].length,
+    referenceDate: refNow
   });
   assert.strictEqual(s3AiredFromCine.length, 9, 'Placeholders sem data do Cour 2 (Abril/2027, E13..E24) jamais devem vazar como publicados');
 
   // Distinção explícita: published vs future vs unavailable
   assert.strictEqual(
-    episodeAvailabilityService.classifyEpisodeStatus(normalized.episodesBySeason[3][0], { seriesId: 'tmdb-220542', season: 3 }),
+    episodeAvailabilityService.classifyEpisodeStatus(normalized.episodesBySeason[3][0], { seriesId: 'tmdb-220542', season: 3, referenceDate: refNow }),
     'published'
   );
   assert.strictEqual(
-    episodeAvailabilityService.classifyEpisodeStatus(normalized.episodesBySeason[3][9], { seriesId: 'tmdb-220542', season: 3 }),
+    episodeAvailabilityService.classifyEpisodeStatus(normalized.episodesBySeason[3][9], { seriesId: 'tmdb-220542', season: 3, referenceDate: refNow }),
     'future'
   );
   episodeAvailabilityService.recordEpisodeSourceFailed('tmdb-220542', 3, 8, false, false);
   assert.strictEqual(
-    episodeAvailabilityService.classifyEpisodeStatus(normalized.episodesBySeason[3][7], { seriesId: 'tmdb-220542', season: 3 }),
+    episodeAvailabilityService.classifyEpisodeStatus(normalized.episodesBySeason[3][7], { seriesId: 'tmdb-220542', season: 3, referenceDate: refNow }),
     'unavailable'
   );
   episodeAvailabilityService.invalidateEpisode('tmdb-220542', 3, 8);
@@ -262,7 +264,7 @@ async function runApothecaryDiariesRegressionSuite() {
   const s3WithNewRelease = normalized.episodesBySeason[3].map(ep =>
     ep.number === 10 ? { ...ep, airDate: '2026-12-01', releaseDate: '2026-12-01' } : ep
   );
-  const s3AfterRelease = episodeAvailabilityService.filterAiredEpisodes(s3WithNewRelease, { seriesYear: 2023 });
+  const s3AfterRelease = episodeAvailabilityService.filterAiredEpisodes(s3WithNewRelease, { seriesYear: 2023, referenceDate: refNow });
   assert.strictEqual(s3AfterRelease.length, 10, 'Quando S03E10 entra em exibição, ele passa a aparecer automaticamente sem hardcode');
 
   // AniList: RELEASING limita por nextAiringEpisode - 1; NOT_YET_RELEASED (Cour 2 Abril/2027) gera 0 episódios

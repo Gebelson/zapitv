@@ -17,6 +17,15 @@ export interface QuarantinedItem {
 }
 
 const STORAGE_QUARANTINE_KEY = 'zapitv_stream_quarantine_v1';
+const TECHNICAL_URL_QUARANTINE_TTL_MS = 6 * 60 * 60 * 1000; // 6h para quarentena técnica de URL (adult/infoHash permanece definitivo)
+
+function sanitizeQuarantineUrlForStorage(identifier: string, type: QuarantinedItem['type']): string {
+  const clean = String(identifier || '').trim().toLowerCase();
+  if (type === 'url' && /^https?:\/\//i.test(clean) && clean.includes('?')) {
+    return clean.split('?')[0];
+  }
+  return clean;
+}
 
 // Hashes e assinaturas confirmadas de trotes, pornografia acidental ou streams maliciosos
 export const KNOWN_MALICIOUS_HASHES: Array<{ hash: string; reason: string }> = [
@@ -103,10 +112,18 @@ export class StreamQuarantineService {
       if (data) {
         const list: QuarantinedItem[] = JSON.parse(data);
         if (Array.isArray(list)) {
+          const now = Date.now();
           list.forEach(item => {
-            if (item && item.id) {
-              this.quarantinedMap.set(item.id.toLowerCase(), item);
+            if (!item || !item.id) return;
+            // Expira quarentenas técnicas antigas de URL (ex.: links expirados antigos) preservando hashes maliciosos e adult_troll
+            if (item.type === 'url') {
+              const qTime = Date.parse(item.quarantinedAt || '');
+              if (!Number.isNaN(qTime) && now - qTime > TECHNICAL_URL_QUARANTINE_TTL_MS) {
+                return;
+              }
             }
+            const safeId = sanitizeQuarantineUrlForStorage(item.id, item.type);
+            this.quarantinedMap.set(safeId, { ...item, id: safeId });
           });
         }
       }
@@ -118,7 +135,20 @@ export class StreamQuarantineService {
   private saveToStorage(): void {
     if (typeof window === 'undefined' || !window.localStorage) return;
     try {
-      const list = Array.from(this.quarantinedMap.values());
+      const now = Date.now();
+      const list = Array.from(this.quarantinedMap.values())
+        .filter(item => {
+          if (item.type === 'url') {
+            const qTime = Date.parse(item.quarantinedAt || '');
+            if (!Number.isNaN(qTime) && now - qTime > TECHNICAL_URL_QUARANTINE_TTL_MS) return false;
+          }
+          return true;
+        })
+        .map(item => ({
+          ...item,
+          id: sanitizeQuarantineUrlForStorage(item.id, item.type)
+        }))
+        .slice(-200);
       localStorage.setItem(STORAGE_QUARANTINE_KEY, JSON.stringify(list));
     } catch (e) {
       console.warn('[StreamQuarantine] Erro ao salvar quarentena no storage:', e);
@@ -136,11 +166,11 @@ export class StreamQuarantineService {
     sourceProvider?: string
   ): void {
     if (!identifier) return;
-    const cleanId = identifier.trim().toLowerCase();
+    const cleanId = sanitizeQuarantineUrlForStorage(identifier, type);
     const item: QuarantinedItem = {
       id: cleanId,
       type,
-      reason,
+      reason: sanitizePlaybackReason(reason) || reason,
       targetTitle,
       sourceProvider,
       quarantinedAt: new Date().toISOString()

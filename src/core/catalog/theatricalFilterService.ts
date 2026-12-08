@@ -2,6 +2,7 @@ import { ContentItem, ContentType } from '../../../types';
 import { TMDB_API_KEY, TMDB_BASE_URL } from '../tmdb/tmdbClient';
 import { trustedTimeService } from '../time/trustedTimeService';
 import { catalogEligibilityService } from './CatalogEligibilityService';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
 
 export type TheatricalStatus = 
   | 'UPCOMING'                  // Ainda não lançado comercialmente no Brasil ou mundialmente
@@ -88,51 +89,23 @@ class TheatricalFilterService {
   }
 
   /**
-   * Identifica se uma fonte ou título é gravação de sala de cinema (CAM / Telesync / HDCAM / Telecine)
+   * Identifica se uma fonte ou título é gravação de sala de cinema (CAM / Telesync / HDCAM / Telecine / Screener / Workprint)
    */
-  public isCamRecording(text: string): boolean {
+  public isCamRecording(text: string, targetTitle?: string): boolean {
     if (!text) return false;
-    const lower = text.toLowerCase();
-
-    // 1. Termos inequívocos de gravação de sala
-    if (/\b(camrip|cam-rip|telesync|tele-?sync|hdcam|hd-ts|hdts|hdtc|hd-tc|tc|telecine|tele-?cine|dvdscr|screener)\b/i.test(lower)) {
-      return true;
-    }
-
-    // 2. Termos em português / descrições de cinema
-    if (/grava[çc][ãa]o de cinema|cinema rip|audio de cinema|sala de cinema/i.test(lower)) {
-      return true;
-    }
-
-    // 3. Palavra isolada "CAM" acompanhada de especificações de vídeo/áudio
-    if (/\bcam\b/i.test(lower) && /\b(x264|x265|720p|1080p|rip|vbr|v2|cinema|sala|audio|line)\b/i.test(lower)) {
-      return true;
-    }
-
-    // 4. TS (Telesync) somente quando acompanhado de release tags, ignorando extensões de URL .ts
-    if (/\bts\b/i.test(lower) && !/\.ts(\?|\/|$)/i.test(lower) && /\b(x264|x265|rip|line|clean|hq|hd)\b/i.test(lower)) {
-      return true;
-    }
-
-    return false;
+    const evaluation = evaluateSourceQualityEligibility({ title: text }, { targetTitle });
+    return evaluation.isProhibitedCam;
   }
 
   /**
    * Identifica se uma fonte retornada por um add-on é na verdade um trailer, teaser ou material promocional
    */
-  public isTrailerOrFakeSource(stream: { title?: string; name?: string; duration?: number; url?: string }): { isFake: boolean; reason?: string } {
+  public isTrailerOrFakeSource(stream: { title?: string; name?: string; description?: string; duration?: number; url?: string }, targetTitle?: string): { isFake: boolean; reason?: string } {
     if (!stream) return { isFake: false };
-    const combined = `${stream.name || ''} ${stream.title || ''} ${stream.url || ''}`.toLowerCase();
-
-    if (/\b(trailer|official trailer|teaser|preview clip|promo video|behind the scenes|making of)\b/i.test(combined)) {
-      return { isFake: true, reason: 'Fonte identificada como trailer/teaser promocional e não como filme completo' };
+    const evaluation = evaluateSourceQualityEligibility(stream, { targetTitle, mediaType: 'movie' });
+    if (evaluation.isTrailerOrSample) {
+      return { isFake: true, reason: evaluation.reason || 'Fonte identificada como trailer/teaser promocional e não como filme completo' };
     }
-
-    // Vídeos de longa-metragem nunca possuem duração inferior a 5 minutos (300 segundos)
-    if (typeof stream.duration === 'number' && stream.duration > 0 && stream.duration < 300) {
-      return { isFake: true, reason: `Duração da mídia (${stream.duration}s) é característica de trailer/amostra e não de filme completo` };
-    }
-
     return { isFake: false };
   }
 
@@ -191,11 +164,12 @@ class TheatricalFilterService {
   public isKnownUnreleasedOrTheatrical(item: ContentItem): boolean {
     if (!item) return false;
     // Listas fixas de títulos envelhecem: um filme pode estrear sem atualização do app.
-    // Só a data futura do próprio item é uma restrição síncrona confiável.
-    const todayStr = new Date().toISOString().slice(0, 10);
+    // Só a data futura do próprio item é uma restrição síncrona confiável (usando relógio confiável).
+    const trustedNow = trustedTimeService.getDate();
+    const todayStr = trustedNow.toISOString().slice(0, 10);
     return Boolean(
       (item.releaseDate && item.releaseDate > todayStr) ||
-      (Number(item.year) > new Date().getFullYear())
+      (Number(item.year) > trustedNow.getFullYear())
     );
   }
 

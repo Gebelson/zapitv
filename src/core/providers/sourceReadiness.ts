@@ -1,6 +1,8 @@
 import type { StremioStream } from '../stremio/stremioTypes';
 import { sanitizePlaybackReason } from '../tracking/mediaLoadingTracker';
 import { deviceCapabilityDetector } from '../stream-engine/deviceCapabilityDetector';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
+import { extractNonSecretUrlIdentityBasis, fnv1a64Hex } from './sourceIdentity';
 
 /**
  * Os 4 estados canônicos do ciclo de vida de uma fonte na ZapiTV:
@@ -37,13 +39,17 @@ export interface DevicePlaybackProfile {
 
 export interface ProblematicSourceRecord {
   url: string;
+  routeBasis: string;
   reason: string;
   timestamp: number;
+  expiresAt: number;
   failuresCount: number;
+  isExpiredReference: boolean;
 }
 
-// Armazenamento em memória de fontes com problemas recentes (quarentena transitória com TTL de 15 minutos)
-const PROBLEMATIC_COOLDOWN_MS = 15 * 60 * 1000;
+// Armazenamento em memória de fontes com problemas recentes (cooldown granular por URL exata vs rota)
+const PROBLEMATIC_COOLDOWN_MS = 5 * 60 * 1000;          // 5 minutos para falha de execução da URL específica
+const EXPIRED_TOKEN_COOLDOWN_MS = 2 * 60 * 1000;        // 2 minutos apenas para o token expirado exato (jamais bloqueia token renovado!)
 const problematicSources = new Map<string, ProblematicSourceRecord>();
 
 /**
@@ -86,37 +92,56 @@ export function getDevicePlaybackProfile(): DevicePlaybackProfile {
 }
 
 /**
- * Normaliza uma URL para chave estável de quarentena.
+ * Normaliza uma URL para chave estável de cooldown preservando distinção de tokens assinados e query IDs:
+ * - Token expirado (?token=OLD) NÃO bloqueia um token renovado (?token=NEW) na mesma rota!
+ * - Streams diferenciados por query (?id=123 vs ?id=456) NÃO colidem!
  */
 function normalizeSourceUrlKey(url: string): string {
-  try {
-    const decoded = decodeURIComponent(url);
-    return decoded.split('?')[0].trim().toLowerCase();
-  } catch {
-    return url.split('?')[0].trim().toLowerCase();
+  const trimmed = String(url || '').trim();
+  const routeBasis = extractNonSecretUrlIdentityBasis(trimmed) || trimmed.split('?')[0].toLowerCase();
+  const qIndex = trimmed.indexOf('?');
+  const queryPart = qIndex >= 0 ? trimmed.slice(qIndex + 1) : '';
+  if (queryPart) {
+    return `${routeBasis}#q:${fnv1a64Hex(queryPart)}`;
   }
+  return routeBasis;
+}
+
+function isExpiredOrAuthFailureReason(reason: string): boolean {
+  return /\b(?:401|403|404|410)\b|expirad|expired|token|signature|assinatura|acesso negado|http_auth|expired_reference/i.test(reason || '');
 }
 
 /**
  * Marca uma fonte como temporariamente problemática após falha real de carregamento, rede ou decodificação.
+ * Nunca bloqueia a rota base quando um token assinado expira — apenas aquela URL exata expirada.
  */
 export function markSourceTemporarilyProblematic(url: string, reason: string): void {
   if (!url) return;
+  const sanitized = sanitizePlaybackReason(reason) || 'Falha de reprodução não especificada';
+  // Cancelamento voluntário pelo usuário JAMAIS marca a fonte como problemática!
+  if (/cancelad[oa]|user_cancelled|abort/i.test(sanitized)) return;
+
   const key = normalizeSourceUrlKey(url);
   const existing = problematicSources.get(key);
   const failuresCount = (existing?.failuresCount || 0) + 1;
-  const sanitized = sanitizePlaybackReason(reason) || 'Falha de reprodução não especificada';
+  const isExpiredReference = isExpiredOrAuthFailureReason(sanitized);
+  const now = Date.now();
+  const ttlMs = isExpiredReference ? EXPIRED_TOKEN_COOLDOWN_MS : PROBLEMATIC_COOLDOWN_MS;
+  const routeBasis = extractNonSecretUrlIdentityBasis(url) || url.split('?')[0].toLowerCase();
 
   problematicSources.set(key, {
-    url,
+    url: '[redacted-url]',
+    routeBasis,
     reason: sanitized,
-    timestamp: Date.now(),
+    timestamp: now,
+    expiresAt: now + ttlMs,
     failuresCount,
+    isExpiredReference,
   });
 }
 
 /**
- * Verifica se a fonte está em período de penalidade temporária (quarentena transitória).
+ * Verifica se a URL exata da fonte está em período de cooldown temporário.
  */
 export function isSourceTemporarilyProblematic(url: string): boolean {
   if (!url) return false;
@@ -124,8 +149,7 @@ export function isSourceTemporarilyProblematic(url: string): boolean {
   const record = problematicSources.get(key);
   if (!record) return false;
 
-  const age = Date.now() - record.timestamp;
-  if (age > PROBLEMATIC_COOLDOWN_MS) {
+  if (Date.now() > record.expiresAt) {
     problematicSources.delete(key);
     return false;
   }
@@ -140,11 +164,35 @@ export function getProblematicSourceReason(url: string): string | undefined {
   const key = normalizeSourceUrlKey(url);
   const record = problematicSources.get(key);
   if (!record) return undefined;
-  if (Date.now() - record.timestamp > PROBLEMATIC_COOLDOWN_MS) {
+  if (Date.now() > record.expiresAt) {
     problematicSources.delete(key);
     return undefined;
   }
   return record.reason;
+}
+
+/**
+ * Limpa uma URL específica do cooldown (ex.: após renovação ou retry manual).
+ */
+export function clearProblematicSource(url: string): void {
+  if (!url) return;
+  problematicSources.delete(normalizeSourceUrlKey(url));
+}
+
+/**
+ * Limpa registros problemáticos pertencentes à mesma rota/host (ex.: revalidação direcionada de obra).
+ */
+export function clearProblematicSourcesForRoute(urlOrHost: string): number {
+  if (!urlOrHost) return 0;
+  const basis = extractNonSecretUrlIdentityBasis(urlOrHost) || urlOrHost.trim().toLowerCase();
+  let removed = 0;
+  for (const [k, rec] of problematicSources.entries()) {
+    if (rec.routeBasis === basis || rec.routeBasis.includes(basis)) {
+      problematicSources.delete(k);
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 /**
@@ -172,6 +220,11 @@ export function isSourceTechnicallyPlayable(
   let url = stream.url;
   try { url = decodeURIComponent(url); } catch {}
   const normUrl = url.toLowerCase();
+
+  // 0. Portão eliminatório de qualidade / anti-CAM / propaganda embutida
+  if (!evaluateSourceQualityEligibility(stream).eligible) {
+    return false;
+  }
 
   // 1. Quarentena transitória por falhas consecutivas nesta sessão
   if (isSourceTemporarilyProblematic(url)) {

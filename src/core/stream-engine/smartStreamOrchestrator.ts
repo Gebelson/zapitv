@@ -470,12 +470,18 @@ export class SmartStreamOrchestrator {
     }
 
     const batchCandidates: SmartSourceCandidate[] = [];
+    const confidenceMap = new Map<string, 'VERIFIED' | 'PROVISIONAL' | 'SUSPICIOUS'>();
     for (const stream of deduped.values()) {
       const { candidate, machine } = progressiveSourceValidator.validateLayer1(
         stream,
         session.context,
         session.canonicalIdentity
       );
+      const confReason = candidate.validation.reasons.find(r => /Camada 1 aprovada \((VERIFIED|PROVISIONAL|SUSPICIOUS)\)/.test(r));
+      const matchedConf = confReason?.match(/\((VERIFIED|PROVISIONAL|SUSPICIOUS)\)/)?.[1] as ('VERIFIED' | 'PROVISIONAL' | 'SUSPICIOUS') | undefined;
+      if (matchedConf) {
+        confidenceMap.set(candidate.candidateId, matchedConf);
+      }
       session.machines.set(candidate.candidateId, machine);
       batchCandidates.push(candidate);
     }
@@ -485,7 +491,8 @@ export class SmartStreamOrchestrator {
       deviceProfile: session.context.deviceProfile,
       preferDubbed: session.context.preferDubbed,
       preferredQuality: session.context.preferredQuality,
-      rememberedSources
+      rememberedSources,
+      canonicalConfidenceByCandidateId: confidenceMap
     });
 
     const usable = ranked.filter(c => !c.scoreBreakdown.eliminated);
@@ -515,6 +522,7 @@ export class SmartStreamOrchestrator {
 
     session.candidates.length = 0;
     session.machines.clear();
+    const batchConfidenceMap = new Map<string, 'VERIFIED' | 'PROVISIONAL' | 'SUSPICIOUS'>();
 
     for (const stream of deduped.values()) {
       this.telemetryTotals.candidatesDiscovered += 1;
@@ -523,6 +531,11 @@ export class SmartStreamOrchestrator {
         session.context,
         session.canonicalIdentity
       );
+      const confReason = candidate.validation.reasons.find(r => /Camada 1 aprovada \((VERIFIED|PROVISIONAL|SUSPICIOUS)\)/.test(r));
+      const matchedConf = confReason?.match(/\((VERIFIED|PROVISIONAL|SUSPICIOUS)\)/)?.[1] as ('VERIFIED' | 'PROVISIONAL' | 'SUSPICIOUS') | undefined;
+      if (matchedConf) {
+        batchConfidenceMap.set(candidate.candidateId, matchedConf);
+      }
       session.candidates.push(candidate);
       session.machines.set(candidate.candidateId, machine);
 
@@ -549,7 +562,8 @@ export class SmartStreamOrchestrator {
       deviceProfile: session.context.deviceProfile,
       preferDubbed: session.context.preferDubbed,
       preferredQuality: session.context.preferredQuality,
-      rememberedSources: options.rememberedSources
+      rememberedSources: options.rememberedSources,
+      canonicalConfidenceByCandidateId: batchConfidenceMap
     });
 
     const toProbe = ranked
@@ -585,7 +599,8 @@ export class SmartStreamOrchestrator {
         deviceProfile: session.context.deviceProfile,
         preferDubbed: session.context.preferDubbed,
         preferredQuality: session.context.preferredQuality,
-        rememberedSources: options.rememberedSources
+        rememberedSources: options.rememberedSources,
+        canonicalConfidenceByCandidateId: batchConfidenceMap
       });
     }
 
@@ -733,10 +748,9 @@ export class SmartStreamOrchestrator {
     cand.validation.layer3PlaybackConfirmation = 'stable';
     this.telemetryTotals.playbacksStable += 1;
 
-    sourceQualityMemory.recordPlaybackConfirmed(
+    sourceQualityMemory.recordPlaybackStable(
       this.buildMemoryDimension(session.context, cand),
       {
-        isStable: true,
         bufferingMs: evidence.bufferingMs,
         watchDurationMs: evidence.watchDurationMs
       }
@@ -842,7 +856,9 @@ export class SmartStreamOrchestrator {
         bufferingMs: errorInput.bufferingMs,
         watchDurationMs: errorInput.watchDurationMs
       });
-      playbackOptimizerService.recordPlaybackFailureForDevice(cand.providerId);
+      if (classified.category !== 'HTTP_AUTH') {
+        playbackOptimizerService.recordPlaybackFailureForDevice(cand.providerId);
+      }
     }
 
     if ((classified.directive === 'retry_same' || classified.directive === 'recover_media') && retryCount < 1) {
