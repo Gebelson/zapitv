@@ -83,12 +83,14 @@ export class EpisodeAvailabilityService {
       seriesYear?: number;
       isAfterFutureEpisode?: boolean;
       episodeTitle?: string;
+      referenceDate?: Date;
     },
     context?: {
       hasOfficialEvidence?: boolean;
       seriesYear?: number;
       isAfterFutureEpisode?: boolean;
       episodeTitle?: string;
+      referenceDate?: Date;
     }
   ): boolean {
     let effReleaseDate: string | null | undefined = undefined;
@@ -101,7 +103,9 @@ export class EpisodeAvailabilityService {
     }
 
     const raw = airDate || effReleaseDate;
-    const now = new Date();
+    const now = effContext?.referenceDate instanceof Date && !isNaN(effContext.referenceDate.getTime())
+      ? effContext.referenceDate
+      : new Date();
     const todayYear = now.getFullYear();
     const todayMonth = now.getMonth();
     const todayDay = now.getDate();
@@ -188,13 +192,18 @@ export class EpisodeAvailabilityService {
       seriesYear?: number;
       isAfterFutureEpisode?: boolean;
       hasAnyDatedEpisodeInSeason?: boolean;
+      referenceDate?: Date;
     }
   ): 'published' | 'future' | 'unavailable' {
     if (!Number.isInteger(ep.number) || ep.number < 1) return 'future';
 
+    const refNow = options?.referenceDate instanceof Date && !isNaN(options.referenceDate.getTime())
+      ? options.referenceDate
+      : new Date();
+
     const rawDate = ep.airDate || ep.releaseDate;
     if (rawDate && typeof rawDate === 'string' && rawDate.trim()) {
-      const aired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate);
+      const aired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, { referenceDate: refNow });
       if (!aired) return 'future';
     } else {
       const hasImage = Boolean((ep.stillPath && ep.stillPath.length > 0) || (ep.image && ep.image.startsWith('http')));
@@ -204,14 +213,15 @@ export class EpisodeAvailabilityService {
       }
       const hasTitle = Boolean(ep.title && ep.title.trim().length > 0 && !/futuro|in[eé]dito|tba|tbd|a anunciar|placeholder|fict[ií]cio/i.test(ep.title));
       const hasId = Boolean(ep.id && !ep.id.includes('placeholder'));
-      const isPastOrCurrentSeason = Boolean(options?.seriesYear && options.seriesYear <= new Date().getFullYear());
+      const isPastOrCurrentSeason = Boolean(options?.seriesYear && options.seriesYear <= refNow.getFullYear());
       const hasOfficialEvidence = (hasTitle && (hasImage || hasId)) || (isPastOrCurrentSeason && (!isGeneric || hasImage));
 
       const aired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, {
         hasOfficialEvidence,
         seriesYear: options?.seriesYear,
         isAfterFutureEpisode: options?.isAfterFutureEpisode,
-        episodeTitle: ep.title
+        episodeTitle: ep.title,
+        referenceDate: refNow
       });
       if (!aired) return 'future';
     }
@@ -244,9 +254,13 @@ export class EpisodeAvailabilityService {
     description?: string;
   }>(
     episodes: T[],
-    seasonContext?: { seriesYear?: number; totalEpisodesCount?: number; isCompletedSeries?: boolean }
+    seasonContext?: { seriesYear?: number; totalEpisodesCount?: number; isCompletedSeries?: boolean; referenceDate?: Date }
   ): T[] {
     if (!Array.isArray(episodes) || episodes.length === 0) return [];
+
+    const refNow = seasonContext?.referenceDate instanceof Date && !isNaN(seasonContext.referenceDate.getTime())
+      ? seasonContext.referenceDate
+      : new Date();
 
     // Ordena por número relativo crescente para que episódios futuros bloqueiem corretamente placeholders subsequentes
     const sorted = [...episodes].sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
@@ -257,7 +271,7 @@ export class EpisodeAvailabilityService {
       if (!Number.isInteger(ep.number) || ep.number < 1) continue;
       const rawDate = ep.airDate || ep.releaseDate;
       if (rawDate && typeof rawDate === 'string' && rawDate.trim()) {
-        if (!this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate)) {
+        if (!this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, { referenceDate: refNow })) {
           firstFutureEpNum = Math.min(firstFutureEpNum, ep.number);
         }
       }
@@ -275,7 +289,7 @@ export class EpisodeAvailabilityService {
       // 2. Verifica se a data cadastrada é explicitamente no futuro
       const rawDate = ep.airDate || ep.releaseDate;
       if (rawDate && typeof rawDate === 'string' && rawDate.trim()) {
-        const isAired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate);
+        const isAired = this.isEpisodeOfficiallyAired(ep.airDate, ep.releaseDate, { referenceDate: refNow });
         if (!isAired) {
           firstFutureEpNum = Math.min(firstFutureEpNum, ep.number);
           continue;
@@ -296,7 +310,7 @@ export class EpisodeAvailabilityService {
 
       const hasTitle = Boolean(ep.title && ep.title.trim().length > 0 && !/futuro|in[eé]dito|tba|tbd|a anunciar|placeholder|fict[ií]cio/i.test(ep.title));
       const hasId = Boolean(ep.id && !ep.id.includes('placeholder'));
-      const isPastOrCurrentSeason = Boolean(seasonContext?.seriesYear && seasonContext.seriesYear <= new Date().getFullYear());
+      const isPastOrCurrentSeason = Boolean(seasonContext?.seriesYear && seasonContext.seriesYear <= refNow.getFullYear());
 
       const hasOfficialEvidence = (hasTitle && (hasImage || hasId)) || (isPastOrCurrentSeason && (!isGeneric || hasImage));
 
@@ -304,7 +318,8 @@ export class EpisodeAvailabilityService {
         hasOfficialEvidence,
         seriesYear: seasonContext?.seriesYear,
         isAfterFutureEpisode: isAfterFuture,
-        episodeTitle: ep.title
+        episodeTitle: ep.title,
+        referenceDate: refNow
       });
 
       if (isAired) {

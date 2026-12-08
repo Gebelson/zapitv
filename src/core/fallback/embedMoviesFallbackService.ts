@@ -98,6 +98,8 @@ export interface EmbedMoviesAuthorizationContext {
   episodeMetadata?: EmbedEpisodeMetadata | null;
   availableSeasons?: number[];
   knownEpisodeNumbers?: number[];
+  verificationState?: string;
+  allConventionalBlockedAsCam?: boolean;
 }
 
 export interface EmbedMoviesAuthorizationResult {
@@ -113,7 +115,9 @@ export interface EmbedMoviesAuthorizationResult {
     | 'ADULT_CONTENT_RESTRICTED'
     | 'INVALID_EPISODE_COORDINATES'
     | 'FUTURE_OR_UNAVAILABLE_EPISODE'
-    | 'SEASON_NOT_AVAILABLE';
+    | 'SEASON_NOT_AVAILABLE'
+    | 'TRANSIENT_FAILURE_RETRY_CONVENTIONAL'
+    | 'THEATRICAL_CAM_ONLY_BLOCKED';
 }
 
 export interface EmbedMoviesCanonicalDescriptor {
@@ -217,6 +221,18 @@ export function checkEmbedMoviesAuthorization(
 
   if ((item as any).type === 'live' || (item as any).mediaFormat === 'live') {
     return { authorized: false, reason: 'LIVE_TV_UNSUPPORTED' };
+  }
+
+  // Requisito 43: NUNCA acionar player alternativo após falha transitória/inconclusiva;
+  // apenas após esgotamento real/conclusivo das fontes convencionais.
+  if (context?.verificationState === 'INCONCLUSIVE' || context?.verificationState === 'SEARCHING' || context?.verificationState === 'RETRYING') {
+    return { authorized: false, reason: 'TRANSIENT_FAILURE_RETRY_CONVENTIONAL' };
+  }
+
+  // Requisito 43: Se todas as fontes convencionais encontradas foram bloqueadas por CAM/gravação de cinema,
+  // não contornar o bloqueio de qualidade/CAM via EmbedMovies.
+  if (context?.allConventionalBlockedAsCam) {
+    return { authorized: false, reason: 'THEATRICAL_CAM_ONLY_BLOCKED' };
   }
 
   if (bannedContentRegistry.isBanned(item)) {

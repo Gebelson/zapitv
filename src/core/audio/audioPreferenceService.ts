@@ -6,6 +6,13 @@ export type AudioTier =
   | 'original'      // Prioridade 3-5: Áudio original da obra
   | 'foreign';      // Prioridade 6: Áudio em outro idioma (sem PT-BR)
 
+export type AudioEvidenceLevel =
+  | 'verified_track'
+  | 'explicit_ptbr_declared'
+  | 'ambiguous_declared'
+  | 'original_declared'
+  | 'unknown';
+
 export interface AudioAnalysisResult {
   tier: AudioTier;
   isPtBr: boolean;
@@ -13,6 +20,7 @@ export interface AudioAnalysisResult {
   isDualAudio: boolean;
   language: 'pt-BR' | 'dual' | 'ja' | 'en' | 'es' | 'ko' | 'pt-PT' | 'fr' | 'de' | 'it' | 'original' | 'unknown' | 'foreign';
   confidence: number;
+  evidenceLevel?: AudioEvidenceLevel;
   reason: string;
 }
 
@@ -32,8 +40,8 @@ const DUAL_PT_PATTERNS = [
   /\[(?:por|pob|pt[-_]?br)[/+](?:jap|jpn|eng|ita|fre|ger|esp|en|ja)\]/i,
   /\b(?:jap|jpn|eng|ita|fre|ger|esp|en|ja)[/+](?:por|pob|pt[-_]?br)\b/i,
   /\b(?:por|pob|pt[-_]?br)[/+](?:jap|jpn|eng|ita|fre|ger|esp|en|ja)\b/i,
-  /\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b.*?\b(dublado|pt[-_]?br|portugu[eê]s|nacional|brazuca)\b/i,
-  /\b(dublado|pt[-_]?br|portugu[eê]s|nacional|brazuca)\b.*?\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b/i,
+  /\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b.*?\b(dublado|pt[-_]?br|portugu[eê]s|áudio\s*nacional|audio\s*nacional)\b/i,
+  /\b(dublado|pt[-_]?br|portugu[eê]s|áudio\s*nacional|audio\s*nacional)\b.*?\b(dual[-_\s]?audio|dual[-_\s]?áudio|multi[-_\s]?audio|multi[-_\s]?áudio)\b/i,
   /\[dual[-_\s]?audio\]\s*\[(?:dublado|pt[-_]?br)\]/i,
   /\[(?:dublado|pt[-_]?br)\]\s*\[dual[-_\s]?audio\]/i,
   /🇧🇷\s*(?:dual[-_\s]?audio|dual[-_\s]?áudio)/i,
@@ -48,15 +56,14 @@ const EXPLICIT_FOREIGN_DUB_PATTERNS = [
 ];
 
 const EXPLICIT_DUBBED_PATTERNS = [
-  /\b(dublado|dublada|dublados|dublagem|dublagem\s*brasileira)\b/i,
+  /\b(dublado|dublada|dublados|dublagem|dublagem\s*brasileira|nacional)\b/i,
   /\[dublado\]/i,
   /\b(fhd[-_]?dublado|hd[-_]?dublado|web[-_]?dl[-_]?dublado|pt[-_]?br\s*dub)\b/i,
-  /\b(audio|áudio)\s*(?:pt[-_]?br|portugu[eê]s|nacional|brasil|brasileiro)\b/i,
-  /\b(?:pt[-_]?br|portugu[eê]s)\s*(?:audio|áudio)\b/i,
-  /\b(brazuca|nacional)\b/i,
+  /\b(audio|áudio)\s*[:=-]?\s*(?:pt[-_]?br|portugu[eê]s|nacional|brasil|brasileiro)\b/i,
+  /\b(?:pt[-_]?br|portugu[eê]s)\s*[:=-]?\s*(?:audio|áudio)\b/i,
   /🇧🇷\s*(?:dublado|dual|áudio|audio)/i,
   /🇧🇷.*?(?:dublado|dual|áudio|audio)/i,
-  /🌎\s*(?:portugu[eê]s|pt[-_]?br)/i
+  /🌎\s*(?:portugu[eê]s|pt[-_]?br)\s*(?:dublado|audio|áudio)/i
 ];
 
 const DUBBED_PTBR_PATTERNS = [
@@ -66,8 +73,8 @@ const DUBBED_PTBR_PATTERNS = [
 const PTBR_AUDIO_INDICATORS = [
   /\b(audio|áudio)\s*[:=-]?\s*(?:pt[-_]?br|portugu[eê]s|nacional|brasil|brasileiro)\b/i,
   /\b(?:pt[-_]?br|portugu[eê]s)\s*[:=-]?\s*(?:audio|áudio)\b/i,
-  /\b(dublagem\s*brasileira|brazuca|nacional)\b/i,
-  /🌎\s*(?:portugu[eê]s|pt[-_]?br)/i,
+  /\b(?:dublagem\s*brasileira|dublado\s*(?:em\s*)?(?:pt[-_]?br|portugu[eê]s|nacional|brasil))\b/i,
+  /🌎\s*(?:portugu[eê]s|pt[-_]?br)\s*(?:dublado|audio|áudio)/i,
   /\[(?:por|pob)\]\s*(?:audio|áudio)/i
 ];
 

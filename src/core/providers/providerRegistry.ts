@@ -21,8 +21,10 @@ import { bannedContentRegistry } from '../catalog/BannedContentRegistry';
 import { playbackOptimizerService } from '../playback/PlaybackOptimizerService';
 import { tvPerformanceService } from '../tv/tvPerformanceService';
 import { LruCache } from '../cache/LruCache';
-import { getRememberedSources, prioritizeRememberedSources } from './sourceMemory';
+import { getRememberedSources, prioritizeRememberedSources, sourceContinuityStore } from './sourceMemory';
 import { isSourceTechnicallyPlayable, isSourceTemporarilyProblematic } from './sourceReadiness';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
+import { extractNonSecretUrlIdentityBasis } from './sourceIdentity';
 import { isNonSeriesAnimeEntry, resolveCanonicalAnimeEntry, resolveCanonicalEpisodeCoordinates } from '../anime/animeSeasonNormalizer';
 import { providerScheduler, parseRetryAfterMs } from '../stream-engine/providerScheduler';
 import { classifyFailureCategory } from '../stream-engine/sourceStateMachine';
@@ -87,6 +89,7 @@ export interface ProviderAttemptDetail {
   durationMs: number;
   outcome: ProviderAttemptOutcome;
   streamCount: number;
+  camRejectedCount?: number;
   httpStatus?: number;
   isTimeout?: boolean;
   success?: boolean;
@@ -421,7 +424,7 @@ export const VERIFIED_TEST_STREAMS: Record<string, StremioStream[]> = {
 class ProviderRegistryService {
   private providers: ProviderConfig[] = [];
   private providerFailures = new Map<string, { count: number; cooldownUntil: number }>();
-  private cache = new LruCache<string, { streams: StremioStream[]; timestamp: number }>(100, 15 * 60 * 1000);
+  private cache = new LruCache<string, { streams: StremioStream[]; timestamp: number }>(100, 5 * 60 * 1000);
   private negativeCache = new LruCache<string, { timestamp: number; reason: string; inconclusive: boolean }>(100, 15 * 1000); // 15s de expiração rápida para cache negativo
   private pending = new Map<string, Promise<StremioStream[]>>();
   private progressiveListeners = new Map<string, Set<(streams: StremioStream[]) => void>>();
@@ -429,8 +432,8 @@ class ProviderRegistryService {
   private inFlightConsumers = new Map<string, Set<AbortSignal | null>>();
   private inFlightControllers = new Map<string, AbortController>();
   private cacheGeneration = 0;
-  private readonly CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutos de retenção em cache
-  private readonly STALE_TTL_MS = 3 * 60 * 1000; // 3 minutos de fresh (stale-while-revalidate após isso)
+  private readonly CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos para mitigar expiração de tokens assinados
+  private readonly STALE_TTL_MS = 2 * 60 * 1000; // 2 minutos de fresh (stale-while-revalidate após isso)
 
   private isCancelled(cacheKey: string): boolean {
     const consumers = this.inFlightConsumers.get(cacheKey);
@@ -1022,17 +1025,27 @@ class ProviderRegistryService {
     // 2. Cache inteligente com separação estrita de positivo vs negativo (Requisito 7)
     if (options?.forceRefresh || options?.bypassNegativeCache) {
       this.negativeCache.delete(cacheKey);
+      if (options?.forceRefresh) {
+        this.cache.delete(cacheKey);
+      }
     } else {
-      // 2.1 Cache positivo (15 minutos de retenção com Stale-While-Revalidate)
+      // 2.1 Cache positivo (5 minutos com revalidação de qualidade e prontidão técnica antes de servir!)
       const cached = this.cache.get(cacheKey);
       if (cached && cached.streams.length > 0) {
         const age = Date.now() - cached.timestamp;
-        if (age < this.CACHE_TTL_MS) {
-          options?.onProgressiveStreams?.(cached.streams);
+        const stillPlayableCached = cached.streams.filter(s =>
+          evaluateSourceQualityEligibility(s, {
+            targetTitle: id.title,
+            originalTitle: id.originalTitle,
+            mediaType: type
+          }).eligible && isSourceTechnicallyPlayable(s)
+        );
+        if (age < this.CACHE_TTL_MS && stillPlayableCached.length > 0) {
+          options?.onProgressiveStreams?.(stillPlayableCached);
           if (options?.onProviderResult) {
             const providers = this.getEligibleProviders();
             for (const p of providers) {
-              const count = cached.streams.filter(s => s.providerId === p.id).length;
+              const count = stillPlayableCached.filter(s => s.providerId === p.id).length;
               options.onProviderResult({
                 providerId: p.id,
                 providerName: p.name,
@@ -1044,9 +1057,9 @@ class ProviderRegistryService {
               });
             }
           }
-          // Se estiver na janela stale, dispara revalidação em segundo plano sem bloquear
+          // Se estiver na janela stale, dispara revalidação em segundo plano sem bloquear (forçando bypass do selectionCache)
           if (age >= this.STALE_TTL_MS && !this.pending.has(cacheKey)) {
-            const bgRequest = this.resolveStreamsFresh(type, id, episode, cacheKey, this.cacheGeneration)
+            const bgRequest = this.resolveStreamsFresh(type, id, episode, cacheKey, this.cacheGeneration, { forceRefresh: true })
               .catch(() => [])
               .finally(() => {
                 if (this.pending.get(cacheKey) === bgRequest) {
@@ -1058,7 +1071,10 @@ class ProviderRegistryService {
             this.pending.set(cacheKey, bgRequest);
           }
           releaseListener();
-          return Promise.resolve(cached.streams);
+          return Promise.resolve(stillPlayableCached);
+        } else if (stillPlayableCached.length === 0) {
+          // Todas as fontes em cache expiraram ou falharam: invalida e busca tokens frescos!
+          this.cache.delete(cacheKey);
         }
       }
 
@@ -1496,11 +1512,21 @@ class ProviderRegistryService {
 
     const identity = canonicalIdentityService.buildIdentity(itemTarget, enrichedEpisode);
 
+    const canonicalMediaType = (identity.canonicalId?.split(':')[0] as 'movie' | 'series' | 'anime') || type;
+    const confirmedVersion = identity.canonicalId
+      ? sourceContinuityStore.getConfirmedVersion({
+          canonicalId: identity.canonicalId,
+          mediaType: canonicalMediaType,
+          season: episode?.season || 0,
+          episode: episode?.episode || 0,
+        })
+      : null;
+
     // Small, bounded global hint; a database outage never blocks source discovery.
     const remembered = await Promise.race([
       getRememberedSources({
         canonicalId: identity.canonicalId || '',
-        mediaType: (identity.canonicalId?.split(':')[0] as 'movie' | 'series' | 'anime') || type,
+        mediaType: canonicalMediaType,
         season: episode?.season || 0, episode: episode?.episode || 0,
       }),
       new Promise<Awaited<ReturnType<typeof getRememberedSources>>>(resolve => setTimeout(() => resolve([]), 400)),
@@ -1541,6 +1567,10 @@ class ProviderRegistryService {
     if (stremioId) {
       // Ordenação inteligente de provedores: prioridade oficial, PT-BR e score histórico de latência/estabilidade
       const sortedAddons = [...stremioAddons].sort((a, b) => {
+        // Prioriza primeiro o provedor da última versão confirmada pelo usuário para continuidade imediata
+        const confirmedA = confirmedVersion && confirmedVersion.providerId === a.id ? 1 : 0;
+        const confirmedB = confirmedVersion && confirmedVersion.providerId === b.id ? 1 : 0;
+        if (confirmedA !== confirmedB) return confirmedB - confirmedA;
         const memoryA = remembered.find(row => row.providerId === a.id)?.score || 0;
         const memoryB = remembered.find(row => row.providerId === b.id)?.score || 0;
         if (memoryA !== memoryB) return memoryB - memoryA;
@@ -1561,6 +1591,7 @@ class ProviderRegistryService {
         const startProviderTime = Date.now();
         let providerSuccess = false;
         let providerStreamCount = 0;
+        let providerCamRejectedCount = 0;
         let providerError: string | undefined;
         let httpStatusCode: number | undefined;
         let retryAfterMs: number | undefined;
@@ -1780,6 +1811,16 @@ class ProviderRegistryService {
             if (parsedStreams.length > 0) {
               providerSuccess = true;
               providerStreamCount = parsedStreams.length;
+              for (const ps of parsedStreams) {
+                const qEval = evaluateSourceQualityEligibility(ps, {
+                  targetTitle,
+                  originalTitle,
+                  mediaType: type
+                });
+                if (!qEval.eligible && (qEval.isProhibitedCam || qEval.isEmbeddedAd)) {
+                  providerCamRejectedCount++;
+                }
+              }
               this.providerFailures.delete(addon.id);
               return parsedStreams;
             }
@@ -1851,21 +1892,25 @@ class ProviderRegistryService {
 
           const providerQueryConcluded = outcome === 'SUCCESS_WITH_STREAMS' || outcome === 'SUCCESS_EMPTY';
 
-          playbackOptimizerService.recordProviderResult(addon.id, duration, providerQueryConcluded);
-          mediaLoadingTracker.recordProviderAttempt(rawTargetId, {
-            providerId: addon.id,
-            providerName: addon.name,
-            durationMs: duration,
-            success: providerQueryConcluded,
-            streamCount: providerStreamCount,
-            error: providerError
-          });
+          // Cancelamento voluntário pelo usuário JAMAIS penaliza a reputação do provedor!
+          if (!userAborted && outcome !== 'CANCELLED') {
+            playbackOptimizerService.recordProviderResult(addon.id, duration, providerQueryConcluded);
+            mediaLoadingTracker.recordProviderAttempt(rawTargetId, {
+              providerId: addon.id,
+              providerName: addon.name,
+              durationMs: duration,
+              success: providerQueryConcluded,
+              streamCount: providerStreamCount,
+              error: providerError
+            });
+          }
           const attemptDetail: ProviderAttemptDetail = {
             providerId: addon.id,
             providerName: addon.name,
             durationMs: duration,
             outcome,
             streamCount: providerStreamCount,
+            camRejectedCount: providerCamRejectedCount > 0 ? providerCamRejectedCount : undefined,
             httpStatus: httpStatusCode,
             isTimeout,
             success: providerQueryConcluded,
@@ -1909,9 +1954,10 @@ class ProviderRegistryService {
                 const rankedInterim = sourceSelectionService.rankStreams(cleanInterim, {
                   hasExternalPtSub: false,
                   preferDubbed: true,
-                  identity
+                  identity,
+                  bypassCache: true
                 });
-                notifyProgressive(prioritizeRememberedSources(rankedInterim, remembered));
+                notifyProgressive(prioritizeRememberedSources(rankedInterim, remembered, confirmedVersion));
               }
             }
             // Descoberta progressiva real (P0):
@@ -2029,12 +2075,18 @@ class ProviderRegistryService {
       hasExternalPtSub = false;
     }
 
-    // 3.1 Deduplicação inteligente entre provedores por infoHash (torrents) e URL normalizada (streams diretos)
+    // 3.1 Deduplicação inteligente preservando streams diferenciados por query ID (ex: ?id=A vs ?id=B) ou bingeGroup
     const seenStreamKeys = new Set<string>();
     const deduplicatedStreams: StremioStream[] = [];
     for (const s of cleanStreams) {
       const hashKey = s.infoHash ? `hash:${s.infoHash.toLowerCase()}:${s.fileIdx || 0}` : '';
-      const urlKey = s.url ? `url:${s.url.trim().toLowerCase().split('?')[0]}` : '';
+      const urlBasis = s.url ? extractNonSecretUrlIdentityBasis(s.url) : '';
+      const binge = String((s.behaviorHints as any)?.bingeGroup || '').toLowerCase();
+      const urlKey = s.url
+        ? (urlBasis.includes('<ephemeral>')
+            ? `ephem:${s.providerId || ''}:${binge}:${(s.name || '').toLowerCase()}:${(s.title || '').toLowerCase()}:${s.url.trim().toLowerCase()}`
+            : `url:${urlBasis || s.url.trim().toLowerCase().split('?')[0]}`)
+        : '';
       const primaryKey = hashKey || urlKey;
 
       if (primaryKey) {
@@ -2051,13 +2103,14 @@ class ProviderRegistryService {
       hasExternalPtSub
     });
 
-    // 5. Ordenar rigorosamente pela hierarquia inteligente com prioridade absoluta para PT-BR e descarte de quarentena:
+    // 5. Ordenar rigorosamente pela hierarquia inteligente (bypass do selectionCache em refresh/retry para nunca descartar tokens frescos!)
     const sorted = prioritizeRememberedSources(sourceSelectionService.rankStreams(deduplicatedStreams, {
       hasExternalPtSub,
       preferDubbed: true,
       identity,
-      cacheKey: `${effectiveCacheKey}_hasPt${hasExternalPtSub}`
-    }), remembered);
+      cacheKey: `${effectiveCacheKey}_hasPt${hasExternalPtSub}`,
+      bypassCache: Boolean(options?.forceRefresh || options?.bypassNegativeCache || options?.isRetryAttempt)
+    }), remembered, confirmedVersion);
     // O MP4 Arthur usa E-AC-3, que pode tocar sem som no navegador. O HLS
     // Shinsu do clássico contém AAC e deve ser tentado primeiro.
     if (imdbStr === 'tt0409591') {

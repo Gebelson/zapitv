@@ -731,7 +731,7 @@ export class StorageService {
     return [...this.itemProgressCache.values()];
   }
 
-  public async saveProgress(progress: WatchProgress): Promise<void> {
+  public async saveProgress(progress: WatchProgress, options?: { forceRemoteSync?: boolean }): Promise<void> {
     const normalizedProgress = normalizeProgress(progress);
     if (!normalizedProgress) return;
     const scope = this.currentScope;
@@ -818,7 +818,7 @@ export class StorageService {
       const timeDeltaSec = lastProgressSync > 0 ? (eventTime - lastProgressSync) / 1000 : 0;
       const isSeekJump = lastRecordedPos >= 0 && posDelta > 30 && Math.abs(posDelta - timeDeltaSec) > 15;
 
-      if (isInitialStart || isFirstCompleted || steadyCheckpointElapsed || isSeekJump) {
+      if (options?.forceRemoteSync || isInitialStart || isFirstCompleted || steadyCheckpointElapsed || isSeekJump) {
         this.lastRemoteProgressSync.set(progressKey, eventTime);
         this.lastRemotePosition.set(progressKey, positionSec);
         if (isFirstCompleted) {

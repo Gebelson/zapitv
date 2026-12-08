@@ -358,9 +358,10 @@ export function classifyFailureCategory(input: {
       targetState: 'REJECTED',
       directive: 'switch_source',
       retryable: false,
-      quarantineSource: true,
+      // URL assinada expirada frequentemente retorna página HTML de erro; jamais banir permanentemente em localStorage!
+      quarantineSource: false,
       countsAgainstCircuitBreaker: false,
-      userMessage: 'O servidor retornou uma página inválida em vez de vídeo.'
+      userMessage: 'O servidor retornou uma resposta inválida ou link expirado em vez de vídeo.'
     };
   }
 

@@ -408,6 +408,36 @@ export const CatalogDiagnosticModal: React.FC<CatalogDiagnosticModalProps> = ({
             </div>
           </div>
 
+          {/* Auditoria Sanitizada de Decisões de Seleção, Qualidade Anti-CAM e Continuidade */}
+          {report.playbackDecisions && report.playbackDecisions.length > 0 && (
+            <div className={`p-4 rounded-2xl border ${isDarkMode ? 'bg-white/5 border-gray-800' : 'bg-gray-50 border-gray-200'}`}>
+              <div className="flex items-center justify-between mb-3">
+                <h4 className="text-xs font-bold uppercase tracking-wider opacity-70 flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-400" />
+                  Decisões de Seleção, Anti-CAM &amp; Continuidade ({report.playbackDecisions.length})
+                </h4>
+                <span className="text-[10px] opacity-60">Telemetria sanitizada (sem URLs, tokens ou PII)</span>
+              </div>
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                {report.playbackDecisions.slice(0, 25).map((ev, idx) => (
+                  <div key={`${ev.timestamp}-${idx}`} className="p-2.5 rounded-xl bg-black/20 text-[11px] flex flex-col gap-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-orange-400 uppercase">{ev.eventType}</span>
+                      <span className="font-mono text-[10px] opacity-60">{ev.canonicalId}{ev.providerId ? ` • ${ev.providerId}` : ''}</span>
+                    </div>
+                    <div className="opacity-85">{ev.reason}</div>
+                    <div className="flex flex-wrap gap-2 text-[10px] opacity-60 font-mono">
+                      {ev.qualityClassification && <span>tier:{ev.qualityClassification}</span>}
+                      {ev.validationResult && <span>val:{ev.validationResult}</span>}
+                      {typeof ev.ttffMs === 'number' && <span>ttff:{ev.ttffMs}ms</span>}
+                      <span>{new Date(ev.timestamp).toLocaleTimeString()}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Métricas dos Provedores */}
           {report.providers.length > 0 && (
             <div className={`p-4 rounded-2xl border ${isDarkMode ? 'bg-white/5 border-gray-800' : 'bg-gray-50 border-gray-200'}`}>

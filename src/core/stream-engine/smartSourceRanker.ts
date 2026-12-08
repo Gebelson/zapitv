@@ -14,11 +14,12 @@
  */
 
 import type { StremioStream } from '../stremio/stremioTypes';
-import type { RememberedSource } from '../providers/sourceMemory';
+import { sourceReference, type RememberedSource } from '../providers/sourceMemory';
 import { audioPreferenceService } from '../audio/audioPreferenceService';
 import { subtitlePreferenceService } from '../subtitles/subtitlePreferenceService';
 import { deviceCapabilityDetector } from './deviceCapabilityDetector';
 import { sourceQualityMemory } from './sourceQualityMemory';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
 import type {
   CandidateScoreBreakdown,
   DeviceCapabilityProfile,
@@ -206,6 +207,26 @@ export class SmartSourceRanker {
     // =========================================================================
     // FILTROS ELIMINATÓRIOS (executados ANTES de qualquer pontuação!)
     // =========================================================================
+    const qualityEval = evaluateSourceQualityEligibility(cand.stream, {
+      mediaType: options.mediaFormat
+    });
+    if (!qualityEval.eligible) {
+      return {
+        eliminated: true,
+        eliminationReason: qualityEval.reason || 'Fonte rejeitada pela política de qualidade/anti-CAM',
+        canonicalScore: -1_000_000,
+        languageScore: 0,
+        compatibilityScore: 0,
+        protocolContainerScore: 0,
+        codecScore: 0,
+        resolutionScore: 0,
+        qualityHistoryScore: 0,
+        sourceMemoryScore: 0,
+        totalScore: -1_000_000,
+        notes: [`ELIMINADO: política de qualidade/anti-CAM (${qualityEval.rejectionCode || 'CAM'})`]
+      };
+    }
+
     if (cand.state === 'REJECTED' || cand.validation.layer1IdentityAndSecurity === 'rejected') {
       return {
         eliminated: true,
@@ -364,11 +385,18 @@ export class SmartSourceRanker {
       notes.push(memEval.reason);
     }
 
-    // 8. Memória Persistida do Servidor (`sourceMemory` — desempate seguro)
+    // 8. Memória Persistida do Servidor (`sourceMemory` — correspondência estrita por providerId + sourceRef/fingerprint, NUNCA provider-only!)
     let sourceMemoryScore = 0;
     if (options.rememberedSources.length > 0) {
-      const match = options.rememberedSources.find(r => r.providerId === cand.providerId);
-      if (match && match.score > 0) {
+      const candRef = sourceReference(cand.stream);
+      const match = options.rememberedSources.find(r =>
+        r.providerId === cand.providerId &&
+        (
+          (r.sourceFingerprint && cand.sourceFingerprint && r.sourceFingerprint === cand.sourceFingerprint) ||
+          r.sourceRef === candRef
+        )
+      );
+      if (match && match.score > 0 && match.releaseTier !== 'cam_blocked' && match.releaseTier !== 'cam_suspect') {
         sourceMemoryScore = Math.min(4_500, Math.round(match.score * 35));
         notes.push(`SourceMemory servidor (+${sourceMemoryScore})`);
       }

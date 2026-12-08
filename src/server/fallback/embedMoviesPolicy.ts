@@ -203,7 +203,7 @@ export function inspectEmbedUpstreamHtml(html: string): {
     return { compatible: false, reason: 'UPSTREAM_DECOY_OR_UNAVAILABLE' };
   }
 
-  // Rejeita páginas decoy, 404, estacionadas ou desafios anti-bot
+  // Rejeita páginas decoy, 404, estacionadas, desafios anti-bot, gravações CAM ou propaganda 1xBet explícita
   const decoyOrErrorPatterns = [
     /investidor\.blog/i,
     /<title[^>]*>\s*404\b/i,
@@ -211,6 +211,8 @@ export function inspectEmbedUpstreamHtml(html: string): {
     /just a moment\.\.\./i,
     /cf-browser-verification|challenge-platform/i,
     /conteudo\s+indispon[ií]vel|conte[úu]do\s+n[ãa]o\s+encontrado/i,
+    /\b(?:hdcam|camrip|telesync|hdts|hdtc|telecine|dvdscr|workprint|gravado\s+no\s+cinema)\b/i,
+    /\b(?:1xbet|1x-bet|onexbet|1xslot)\b/i,
   ];
   if (decoyOrErrorPatterns.some((re) => re.test(trimmed))) {
     return { compatible: false, reason: 'UPSTREAM_DECOY_OR_UNAVAILABLE' };

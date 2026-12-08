@@ -5,6 +5,7 @@ import { streamQuarantineService } from '../security/streamQuarantineService';
 import { LruCache } from '../cache/LruCache';
 import { resolveValidationTargetUrl } from './validationTargetUrl';
 import { theatricalFilterService } from '../catalog/theatricalFilterService';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
 
 export interface StreamValidationResult {
   valid: boolean;
@@ -397,19 +398,36 @@ class StreamValidator {
         data.isParked = true;
       }
 
-      this.cache.set(url, { result: data, timestamp: Date.now() });
+      // Sonda executada pelo IP do servidor pode receber 403/405/429/5xx enquanto o navegador reproduz normalmente
+      // (ex: FrostStream/CDNs sensíveis a IP de datacenter/Referer). Nunca envenenar reprodução ativa nem cachear por 5m!
+      const isServerSideProvisionalBlock =
+        !data.valid &&
+        !data.isParked &&
+        !data.requiresEngine &&
+        (data.status === 403 || data.status === 405 || data.status === 429 || (typeof data.status === 'number' && data.status >= 500));
+
+      if (isServerSideProvisionalBlock) {
+        return {
+          ...data,
+          valid: true,
+          reason: `Sonda de servidor inconclusiva (HTTP ${data.status}); validação delegada ao player do navegador`
+        };
+      }
+
+      if (data.valid || data.isParked || data.requiresEngine) {
+        this.cache.set(url, { result: data, timestamp: Date.now() });
+      }
       return data;
     } catch (err: any) {
       // Não tratar falhas de HEAD/CORS/Timeout temporário como prova definitiva de indisponibilidade
+      // nem envenenar cache negativo por 5 minutos.
       const isMediaExtension = url.includes('.m3u8') || url.includes('.mp4') || url.includes('.webm') || url.includes('.mpd');
-      const result: StreamValidationResult = {
+      return {
         valid: isMediaExtension,
         url,
         reason: `Verificação leve em segundo plano pendente (${err.message})`,
         latencyMs: Date.now() - start
       };
-      this.cache.set(url, { result, timestamp: Date.now() });
-      return result;
     }
   }
 
@@ -857,7 +875,12 @@ class StreamValidator {
       if (!s.url && !s.infoHash) return false;
       if (s.url && this.isUrlBlacklisted(s.url)) return false;
       if (s.url && videoAdBlocker.isStreamBlocked(s.url)) return false;
-      if (theatricalFilterService.isCamRecording(`${s.name || ''} ${s.title || ''}`)) return false;
+      const qualityCheck = evaluateSourceQualityEligibility(s, {
+        targetTitle,
+        originalTitle,
+        mediaType: episodeParams ? 'series' : 'movie'
+      });
+      if (!qualityCheck.eligible) return false;
       return this.isStreamMatchingTargetTitle(s, targetTitle, originalTitle, alternateTitles, episodeParams);
     });
   }

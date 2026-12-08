@@ -1,6 +1,8 @@
 import { StremioStream } from '../stremio/stremioTypes';
 import { CanonicalMediaIdentity } from '../identity/canonicalIdentity';
 import { sourceConfidenceEngine } from '../identity/sourceConfidenceEngine';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
+import { extractNonSecretUrlIdentityBasis } from './sourceIdentity';
 import { streamQuarantineService } from '../security/streamQuarantineService';
 import { videoAdBlocker } from '../security/videoAdBlocker';
 import { audioPreferenceService } from '../audio/audioPreferenceService';
@@ -89,7 +91,7 @@ export class MediaSourceValidationService {
    * Gera uma chave única e estável para a fonte
    */
   public getSourceKey(mediaId: string, stream: StremioStream, season?: number, episode?: number): string {
-    const rawUrl = stream.url || stream.infoHash || `${stream.name}-${stream.title}`;
+    const rawUrl = stream.url ? extractNonSecretUrlIdentityBasis(stream.url) || stream.url.split('?')[0] : (stream.infoHash || `${stream.name}-${stream.title}`);
     const epKey = season !== undefined && episode !== undefined ? `_s${season}e${episode}` : '';
     return `${mediaId.toLowerCase()}${epKey}_${rawUrl.toLowerCase()}`;
   }
@@ -111,7 +113,10 @@ export class MediaSourceValidationService {
                 ? REJECTED_CACHE_TTL_MS
                 : (item.availability === 'ready' ? VALIDATION_CACHE_TTL_MS : TRANSIENT_CACHE_TTL_MS);
               if (now - item.lastChecked < ttl) {
-                // Invalida do cache qualquer fonte que não atenda à política corrigida de identidade
+                // Requisito 55: descarta registros legados de CAM/proibidos ou URLs com token vazado
+                if (item.originalStream && !evaluateSourceQualityEligibility(item.originalStream).eligible) {
+                  continue;
+                }
                 if (item.canonicalIdentity && item.originalStream) {
                   const conf = sourceConfidenceEngine.evaluate(item.originalStream, item.canonicalIdentity);
                   if (!conf.isMatch || conf.confidence === 'REJECTED' || conf.confidence === 'QUARANTINED') {
@@ -130,12 +135,21 @@ export class MediaSourceValidationService {
   }
 
   /**
-   * Salva cache persistente
+   * Salva cache persistente (sanitizado: nunca persiste tokens assinados ou query strings sensíveis em localStorage!)
    */
   private saveToStorage(): void {
     if (typeof window === 'undefined' || !window.localStorage) return;
     try {
-      const items = Array.from(this.cache.values()).slice(-500);
+      const items = Array.from(this.cache.values())
+        .slice(-300)
+        .map(rec => ({
+          ...rec,
+          url: rec.url ? rec.url.split('?')[0] : rec.url,
+          originalStream: rec.originalStream ? {
+            ...rec.originalStream,
+            url: rec.originalStream.url ? rec.originalStream.url.split('?')[0] : rec.originalStream.url
+          } : rec.originalStream
+        }));
       localStorage.setItem(STORAGE_VALIDATED_SOURCES_KEY, JSON.stringify(items));
     } catch (e) {
       console.warn('[MediaSourceValidationService] Erro ao salvar cache de validação:', e);
@@ -202,8 +216,8 @@ export class MediaSourceValidationService {
       else if (q.includes('360')) qualities.push('360p');
     }
 
-    // Padrão conservador se nada for encontrado: 1080p ou 720p (NUNCA 4K inventado!)
-    return qualities.length > 0 ? qualities : ['1080p'];
+    // Sem resolução declarada: não fabricar "1080p" — retorna lista vazia ou resolução desconhecida honesta
+    return qualities;
   }
 
   /**
@@ -217,7 +231,7 @@ export class MediaSourceValidationService {
     if (resolutions.includes('720p')) return '720p';
     if (resolutions.includes('480p')) return '480p';
     if (resolutions.includes('360p')) return '360p';
-    return resolutions[0] || '1080p';
+    return resolutions[0] || 'Auto';
   }
 
   /**
@@ -291,6 +305,35 @@ export class MediaSourceValidationService {
         validationState: 'rejected',
         lastChecked: now,
         rejectionReason: 'Stream sem URL válida de reprodução',
+        originalStream: stream
+      };
+    }
+
+    // 1.5 Portão eliminatório de qualidade / anti-CAM / propaganda embutida
+    const qualityEval = evaluateSourceQualityEligibility(stream, {
+      targetTitle: context.mediaTitle,
+      mediaType: context.mediaType
+    });
+    if (!qualityEval.eligible) {
+      return {
+        mediaId: context.mediaId,
+        sourceId: sourceKey,
+        providerId,
+        providerName,
+        url: rawUrl.split('?')[0],
+        season: context.season,
+        episode: context.episode,
+        streamType: this.detectStreamType(rawUrl),
+        audioLanguages: [],
+        availableAudioTracks: [],
+        availableResolutions: [],
+        resolutionsByAudioTrack: {},
+        hasFunctionalAudio: false,
+        audioValidationReason: qualityEval.reason || 'Fonte proibida pela política de qualidade/CAM',
+        availability: 'rejected',
+        validationState: 'rejected',
+        lastChecked: now,
+        rejectionReason: qualityEval.reason || 'Fonte bloqueada pela política anti-CAM',
         originalStream: stream
       };
     }
@@ -593,13 +636,22 @@ export class MediaSourceValidationService {
   }
 
   /**
-   * Invalida registros de uma fonte quando ocorre erro de reprodução
+   * Invalida registros de uma fonte quando ocorre erro de reprodução.
+   * Falhas de token expirado/HTTP 401-403-410/rede usam TTL transitório (3m) em vez de banimento de 6h!
    */
   public invalidateSource(mediaId: string, streamUrl: string, reason: string): void {
+    const cleanUrl = String(streamUrl || '').split('?')[0];
+    const isTransientOrExpired = /\b(?:401|403|410|429|5\d\d)\b|expirad|expired|token|timeout|rede|network|buffer|abort|cancel/i.test(reason || '');
     for (const record of this.cache.values()) {
-      if (record.mediaId === mediaId && record.url === streamUrl) {
-        record.availability = 'rejected';
-        record.validationState = 'rejected';
+      const recCleanUrl = String(record.url || '').split('?')[0];
+      if (record.mediaId === mediaId && (record.url === streamUrl || recCleanUrl === cleanUrl)) {
+        if (isTransientOrExpired) {
+          record.availability = 'unavailable';
+          record.validationState = 'discovered';
+        } else {
+          record.availability = 'rejected';
+          record.validationState = 'rejected';
+        }
         record.rejectionReason = reason;
         record.lastChecked = Date.now();
       }

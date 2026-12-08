@@ -42,9 +42,19 @@ const SENSITIVE_QUERY_KEYS = /(?:^|[?&])(?:token|sig|signature|auth|key|apikey|a
 const INLINE_EMAIL_REGEX = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
 const INLINE_BEARER_REGEX = /\bBearer\s+\S+/gi;
 
+function compactSegmentHash(segment: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < segment.length; i++) {
+    h ^= segment.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
 /**
  * Gera chave segura e não sensível a partir de qualquer URL ou identificador,
- * removendo tokens, parâmetros assinados, credenciais e dados pessoais.
+ * removendo tokens, parâmetros assinados, credenciais e dados pessoais
+ * SEM colapsar IDs hexadecimais de mídias diferentes na mesma chave!
  */
 export function sanitizeCacheKey(raw: string): string {
   const input = String(raw || '').trim();
@@ -55,8 +65,8 @@ export function sanitizeCacheKey(raw: string): string {
       // Nunca inclui username/password nem query string potencialmente assinada
       const cleanPath = u.pathname
         .replace(INLINE_EMAIL_REGEX, '<redacted>')
-        .replace(/\/[a-f0-9]{24,}\b/gi, '/<hash>')
-        .slice(0, 120);
+        .replace(/\/([a-f0-9]{24,})(?=\/|$)/gi, (_m, hex) => `/<id:${compactSegmentHash(hex)}>`)
+        .slice(0, 140);
       return `${u.hostname.toLowerCase()}${cleanPath}`;
     } catch {
       return input

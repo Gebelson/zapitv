@@ -6,9 +6,10 @@ import { canonicalIdentityService } from '../identity/canonicalIdentity';
 import { sourceConfidenceEngine } from '../identity/sourceConfidenceEngine';
 import { streamValidator } from './streamValidator';
 import { sourceSelectionService } from '../selection/sourceSelectionService';
-import { isSourcePlayableHere } from './sourceReadiness';
+import { isSourcePlayableHere, clearProblematicSourcesForRoute } from './sourceReadiness';
 import { diagnosticService } from '../catalog/DiagnosticService';
 import { smartStreamOrchestrator } from '../stream-engine/smartStreamOrchestrator';
+import { evaluateSourceQualityEligibility, sanitizeDiagnosticString } from '../quality/mediaQualityPolicy';
 import { animeSeasonMappingService } from '../anime/animeSeasonMappingService';
 import {
   matchSplitAnimeSeasonEntry,
@@ -62,6 +63,7 @@ export interface VerificationDiagnosticLog {
   returnedStreamsCount: number;
   approvedStreamsCount: number;
   rejectedStreamsCount?: number;
+  camRejectedCount?: number;
   rejectedStreams: { title: string; providerId?: string; reason: string }[];
   pipelineTraces?: PipelineTraceStep[];
   timeouts: string[];
@@ -175,6 +177,9 @@ class SourceVerificationService {
         diagnostic.networkErrors.push({ providerId: detail.providerId, error: detail.error });
       }
       diagnostic.returnedStreamsCount += detail.streamCount;
+      if (detail.camRejectedCount && detail.camRejectedCount > 0) {
+        diagnostic.camRejectedCount = (diagnostic.camRejectedCount || 0) + detail.camRejectedCount;
+      }
 
       let trace = pipelineTraces.find(t => t.providerId === detail.providerId);
       if (!trace) {
@@ -184,16 +189,26 @@ class SourceVerificationService {
           httpStatus: detail.httpStatus,
           outcome: detail.outcome,
           streamsReceived: detail.streamCount,
-          filteredOutCount: 0,
-          filterReasons: [],
+          filteredOutCount: detail.camRejectedCount || 0,
+          filterReasons: detail.camRejectedCount ? ['CAM_BLOCKED'] : [],
           approvedCount: 0,
           playerState: 'NOT_REACHED',
-          dropReason: detail.streamCount === 0 ? 'Provedor confirmou ausência de fontes (0 streams)' : undefined
+          dropReason: detail.streamCount === 0
+            ? 'Provedor confirmou ausência de fontes (0 streams)'
+            : (detail.camRejectedCount && detail.camRejectedCount >= detail.streamCount
+                ? 'Todas as fontes retornadas foram bloqueadas pela política anti-CAM'
+                : undefined)
         };
         pipelineTraces.push(trace);
       } else {
         trace.outcome = detail.outcome;
         trace.streamsReceived += detail.streamCount;
+        if (detail.camRejectedCount && detail.camRejectedCount > 0) {
+          trace.filteredOutCount += detail.camRejectedCount;
+          if (!trace.filterReasons.includes('CAM_BLOCKED')) {
+            trace.filterReasons.push('CAM_BLOCKED');
+          }
+        }
         trace.httpStatus = detail.httpStatus || trace.httpStatus;
         if (detail.streamCount === 0 && !trace.dropReason) {
           trace.dropReason = 'Provedor confirmou ausência de fontes (0 streams)';
@@ -297,14 +312,39 @@ class SourceVerificationService {
 
 
 
-    // Validação estrita de compatibilidade técnica e correspondência canônica de identidade
+    // Validação estrita de qualidade/anti-CAM, compatibilidade técnica e correspondência canônica de identidade
     const isPlayableAndCanonicallyVerified = (s: StremioStream): boolean => {
+      const qualityEval = evaluateSourceQualityEligibility(s, {
+        targetTitle: item.title,
+        originalTitle: item.originalTitle,
+        mediaType: streamType
+      });
+      if (!qualityEval.eligible) {
+        diagnosticService.recordRejection(
+          qualityEval.isEmbeddedAd ? 'parkedOrAdDomain' : 'camOrTelesync'
+        );
+        diagnosticService.recordPlaybackDecision({
+          canonicalId: canonicalIdentity.canonicalId || item.id,
+          providerId: s.providerId,
+          eventType: 'rejected',
+          qualityClassification: qualityEval.releaseTier,
+          evidence: qualityEval.evidence,
+          validationResult: qualityEval.rejectionCode || 'CAM_BLOCKED',
+          reason: qualityEval.reason || 'Fonte rejeitada pela política anti-CAM'
+        });
+        diagnostic.rejectedStreams.push({
+          title: sanitizeDiagnosticString(s.title || s.name || 'Stream sem título', 120),
+          providerId: s.providerId,
+          reason: sanitizeDiagnosticString(qualityEval.reason || 'Fonte rejeitada pela política anti-CAM', 160)
+        });
+        return false;
+      }
       if (!isSourcePlayableHere(s)) {
         diagnosticService.recordRejection('invalidMediaFormat');
         diagnostic.rejectedStreams.push({
-          title: s.title || s.name || 'Stream sem título',
+          title: sanitizeDiagnosticString(s.title || s.name || 'Stream sem título', 120),
           providerId: s.providerId,
-          reason: 'Incompatível com o ambiente de reprodução / dependência de Stremio Engine local'
+          reason: 'Incompatível com o ambiente de reprodução / temporariamente indisponível ou depende de Stremio Engine local'
         });
         return false;
       }
@@ -312,9 +352,9 @@ class SourceVerificationService {
       if (!evaluation.isMatch || evaluation.confidence === 'REJECTED' || evaluation.confidence === 'QUARANTINED') {
         diagnosticService.recordRejection(evaluation.confidence === 'QUARANTINED' ? 'parkedOrAdDomain' : 'identityMismatch');
         diagnostic.rejectedStreams.push({
-          title: s.title || s.name || 'Stream sem título',
+          title: sanitizeDiagnosticString(s.title || s.name || 'Stream sem título', 120),
           providerId: s.providerId,
-          reason: evaluation.reasons.join(', ') || ('Confiança: ' + evaluation.confidence) 
+          reason: sanitizeDiagnosticString(evaluation.reasons.join(', ') || ('Confiança: ' + evaluation.confidence), 160)
         });
         return false;
       }
@@ -418,6 +458,16 @@ class SourceVerificationService {
         errorMessage: MSG_INCONCLUSIVE,
         diagnosticLog: diagnostic
       };
+    }
+
+    // Se a Fase 1 retornou candidatos elegíveis pela política de qualidade que estavam todos em cooldown
+    // (ex: tokens assinados expirados na sessão anterior), limpa cooldown apenas das rotas desta obra antes da Fase 2!
+    if (phase1Candidates.length > 0 && phase1Playable.length === 0) {
+      for (const s of phase1Candidates) {
+        if (s.url && evaluateSourceQualityEligibility(s, { targetTitle: item.title, originalTitle: item.originalTitle, mediaType: streamType }).eligible) {
+          clearProblematicSourcesForRoute(s.url);
+        }
+      }
     }
 
     // =========================================================================
@@ -691,8 +741,18 @@ class SourceVerificationService {
 
     // Ausência confirmada: todos os provedores elegíveis responderam conclusivamente com ausência de fontes
     diagnostic.finalState = 'UNAVAILABLE';
-    diagnostic.detailedState = (candidatePool.length > 0 || diagnostic.rejectedStreams.length > 0) ? 'SOURCE_REJECTED' : 'NO_SOURCE_RETURNED';
-    diagnostic.inconclusiveReason = 'Ausência de fontes comprovada em todos os provedores elegíveis';
+    diagnostic.detailedState = (candidatePool.length > 0 || diagnostic.rejectedStreams.length > 0 || (diagnostic.camRejectedCount ?? 0) > 0)
+      ? 'SOURCE_REJECTED'
+      : 'NO_SOURCE_RETURNED';
+    diagnostic.inconclusiveReason = (diagnostic.camRejectedCount ?? 0) > 0 && diagnostic.approvedStreamsCount === 0
+      ? 'Todas as fontes convencionais encontradas foram rejeitadas pela política anti-CAM/qualidade'
+      : 'Ausência de fontes comprovada em todos os provedores elegíveis';
+    diagnosticService.recordPlaybackDecision({
+      canonicalId: canonicalIdentity.canonicalId || item.id,
+      eventType: 'unavailable',
+      validationResult: diagnostic.detailedState,
+      reason: diagnostic.inconclusiveReason
+    });
     this.recordLog(diagnostic);
     options?.onStateChange?.('UNAVAILABLE', MSG_UNAVAILABLE);
     return {
@@ -713,8 +773,13 @@ class SourceVerificationService {
   ): StremioStream | null {
     if (!allStreams || allStreams.length === 0) return null;
 
-    // Descarta a fonte que falhou
-    const candidates = allStreams.filter(s => s.url !== currentStreamUrl && Boolean(s.url));
+    // Descarta a fonte que falhou e exige elegibilidade anti-CAM + prontidão técnica no dispositivo
+    const candidates = allStreams.filter(s =>
+      s.url !== currentStreamUrl &&
+      Boolean(s.url) &&
+      evaluateSourceQualityEligibility(s).eligible &&
+      isSourcePlayableHere(s)
+    );
     if (candidates.length === 0) return null;
 
     // Preserva o áudio/dublagem preferido se especificado

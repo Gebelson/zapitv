@@ -1,5 +1,32 @@
 import { mediaAvailabilityIndex, MediaAvailability, AvailabilityStats } from './MediaAvailabilityIndex';
 import { providerRegistry } from '../providers/providerRegistry';
+import { sanitizeDiagnosticString } from '../quality/mediaQualityPolicy';
+
+export type PlaybackDecisionEventType =
+  | 'selected'
+  | 'rejected'
+  | 'continuity_matched'
+  | 'source_switched'
+  | 'playback_confirmed'
+  | 'startup_failed'
+  | 'runtime_failed'
+  | 'unavailable';
+
+export interface PlaybackDecisionEvent {
+  timestamp: string;
+  sessionId?: string;
+  canonicalId: string;
+  providerId?: string;
+  sourceRef?: string;
+  sourceFingerprint?: string;
+  eventType: PlaybackDecisionEventType;
+  qualityClassification?: string;
+  evidence?: string[];
+  validationResult?: string;
+  cacheState?: string;
+  ttffMs?: number;
+  reason: string;
+}
 
 export interface ProviderDiagnostic {
   id: string;
@@ -41,6 +68,7 @@ export interface CatalogDiagnosticReport {
   };
   providers: ProviderDiagnostic[];
   rejections: RejectionStats;
+  playbackDecisions: PlaybackDecisionEvent[];
 }
 
 export interface CanonicalTraceResult {
@@ -76,6 +104,40 @@ export class DiagnosticService {
   };
 
   private providerMetrics = new Map<string, { queryCount: number; successCount: number; errorCount: number; latencies: number[] }>();
+  private playbackDecisions: PlaybackDecisionEvent[] = [];
+  private readonly MAX_DECISION_EVENTS = 120;
+
+  public recordPlaybackDecision(input: Omit<PlaybackDecisionEvent, 'timestamp'>): void {
+    const entry: PlaybackDecisionEvent = {
+      timestamp: new Date().toISOString(),
+      sessionId: input.sessionId ? sanitizeDiagnosticString(input.sessionId, 64) : undefined,
+      canonicalId: sanitizeDiagnosticString(input.canonicalId || 'unknown', 120),
+      providerId: input.providerId ? sanitizeDiagnosticString(input.providerId, 64) : undefined,
+      sourceRef: input.sourceRef ? sanitizeDiagnosticString(input.sourceRef, 160) : undefined,
+      sourceFingerprint: input.sourceFingerprint ? sanitizeDiagnosticString(input.sourceFingerprint, 64) : undefined,
+      eventType: input.eventType,
+      qualityClassification: input.qualityClassification ? sanitizeDiagnosticString(input.qualityClassification, 48) : undefined,
+      evidence: Array.isArray(input.evidence) ? input.evidence.map(e => sanitizeDiagnosticString(e, 64)).filter(Boolean).slice(0, 6) : undefined,
+      validationResult: input.validationResult ? sanitizeDiagnosticString(input.validationResult, 64) : undefined,
+      cacheState: input.cacheState ? sanitizeDiagnosticString(input.cacheState, 48) : undefined,
+      ttffMs: typeof input.ttffMs === 'number' && Number.isFinite(input.ttffMs) ? Math.round(input.ttffMs) : undefined,
+      reason: sanitizeDiagnosticString(input.reason || 'Sem detalhe adicional', 220),
+    };
+    this.playbackDecisions.unshift(entry);
+    if (this.playbackDecisions.length > this.MAX_DECISION_EVENTS) {
+      this.playbackDecisions.length = this.MAX_DECISION_EVENTS;
+    }
+  }
+
+  public getPlaybackDecisions(canonicalId?: string): PlaybackDecisionEvent[] {
+    if (!canonicalId) return [...this.playbackDecisions];
+    const clean = sanitizeDiagnosticString(canonicalId, 120).toLowerCase();
+    return this.playbackDecisions.filter(e => e.canonicalId.toLowerCase().includes(clean));
+  }
+
+  public clearPlaybackDecisionsForTest(): void {
+    this.playbackDecisions = [];
+  }
 
   public static getInstance(): DiagnosticService {
     if (!DiagnosticService.instance) {
@@ -144,7 +206,7 @@ export class DiagnosticService {
         errorCount: metric.errorCount,
         averageLatencyMs: avgLatency,
         lastChecked: p.lastChecked,
-        lastError: p.errorMessage
+        lastError: p.errorMessage ? sanitizeDiagnosticString(p.errorMessage, 180) : undefined
       };
     });
 
@@ -165,7 +227,8 @@ export class DiagnosticService {
         originalAudioCount: this.sourcesOriginal
       },
       providers: providersReport,
-      rejections: { ...this.rejections }
+      rejections: { ...this.rejections },
+      playbackDecisions: [...this.playbackDecisions]
     };
   }
 

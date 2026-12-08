@@ -11,6 +11,7 @@ import { StremioStream } from '../../core/stremio/stremioTypes';
 import { canonicalIdentityService } from '../../core/identity/canonicalIdentity';
 import { sourceConfidenceEngine, SourceConfidence } from '../../core/identity/sourceConfidenceEngine';
 import { streamQuarantineService } from '../../core/security/streamQuarantineService';
+import { sanitizeDiagnosticString } from '../../core/quality/mediaQualityPolicy';
 import { providerRegistry } from '../../core/providers/providerRegistry';
 import { playbackOptimizerService, PlaybackTelemetry, NetworkProfile, DeviceProfile } from '../../core/playback/PlaybackOptimizerService';
 
@@ -408,7 +409,7 @@ export const ZapiStreamDiagnosticsModal: React.FC<ZapiStreamDiagnosticsModalProp
               {quarantineList.map((q, idx) => (
                 <div key={idx} className="p-3 rounded-xl bg-purple-500/5 border border-purple-500/20 flex flex-col gap-1">
                   <div className="flex items-center justify-between">
-                    <span className="font-mono text-purple-300 font-bold text-[11px]">{q.id}</span>
+                    <span className="font-mono text-purple-300 font-bold text-[11px]">{sanitizeDiagnosticString(q.id, 100)}</span>
                     <span className="text-[10px] text-purple-400 uppercase font-bold">{q.type}</span>
                   </div>
                   <div className="text-gray-300 text-[11px]">{q.reason}</div>

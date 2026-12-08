@@ -27,6 +27,8 @@ import { isSourceTemporarilyProblematic } from '../providers/sourceReadiness';
 import { deviceCapabilityDetector } from './deviceCapabilityDetector';
 import { SourceStateMachine, classifyFailureCategory } from './sourceStateMachine';
 import { smartStreamCache, sanitizeCacheKey } from './smartStreamCache';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
+import { buildStableSourceIdentity } from '../providers/sourceIdentity';
 import type {
   DeviceCapabilityProfile,
   FailureCategory,
@@ -183,12 +185,7 @@ export function inspectMediaPayloadSnippet(input: {
 }
 
 export function buildSourceFingerprint(stream: StremioStream): string {
-  const provider = String(stream.providerId || 'unknown').toLowerCase();
-  if (stream.infoHash) {
-    return `${provider}:hash:${String(stream.infoHash).toLowerCase().slice(0, 16)}`;
-  }
-  const safeUrl = sanitizeCacheKey(stream.url || stream.title || stream.name || 'empty');
-  return `${provider}:${safeUrl}`;
+  return buildStableSourceIdentity(stream).sourceFingerprint;
 }
 
 export class ProgressiveSourceValidator {
@@ -257,6 +254,21 @@ export class ProgressiveSourceValidator {
       candidate.stateHistory = machine.getHistory();
       if (failureCategory) candidate.failureCategory = failureCategory;
     };
+
+    // 1.0 Política obrigatória anti-CAM / propaganda embutida / trailer ANTES de qualquer aprovação
+    const qualityEval = evaluateSourceQualityEligibility(stream, {
+      targetTitle: context.title,
+      originalTitle: context.originalTitle,
+      mediaType: context.mediaType
+    });
+    if (!qualityEval.eligible) {
+      const reason = qualityEval.reason || 'Fonte proibida pela política de qualidade/anti-CAM';
+      validation.layer1IdentityAndSecurity = 'rejected';
+      validation.reasons.push(reason);
+      machine.transition('REJECTED', reason, { failureCategory: 'SECURITY_BLOCKED' });
+      syncFromMachine('SECURITY_BLOCKED');
+      return { candidate, machine };
+    }
 
     // 1.1 Quarentena e segurança de URL
     const quarantine = streamQuarantineService.evaluateQuarantine(stream, context.title);

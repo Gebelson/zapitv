@@ -1,4 +1,5 @@
 import { StremioStream } from '../stremio/stremioTypes';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
 
 export type AdAuditStatus = 'limpo' | 'suspeito' | 'bloqueado por propaganda embutida';
 
@@ -39,6 +40,17 @@ export const BETTING_KEYWORDS = [
   '1x_bet',
   '1x bet',
   'onexbet',
+  '1xslot',
+  '1win',
+  'pinup',
+  'pin-up',
+  'betwinner',
+  '22bet',
+  'megapari',
+  'bc.game',
+  'stake casino',
+  'betnacional',
+  '7games',
   'bet365',
   'betano',
   'blaze',
@@ -157,10 +169,16 @@ class VideoAdBlockerService {
   }
 
   /**
-   * Avalia os metadados do stream (título, release, provedor, URL) em busca de marcas de apostas ou tags de publicidade.
+   * Avalia os metadados do stream (título, release, provedor, filename, URL) em busca de marcas de apostas ou tags de publicidade.
    */
   public hasBettingMetadata(stream: StremioStream): { hasAd: boolean; term?: string } {
-    const combined = `${stream.name || ''} ${stream.title || ''} ${stream.description || ''} ${stream.url || ''}`.toLowerCase();
+    const filename = (stream.behaviorHints as any)?.filename || '';
+    const combined = `${stream.name || ''} ${stream.title || ''} ${stream.description || ''} ${filename} ${stream.url || ''}`.toLowerCase();
+
+    const policyEval = evaluateSourceQualityEligibility(stream);
+    if (policyEval.isEmbeddedAd) {
+      return { hasAd: true, term: policyEval.matchedSignatures[0] || 'embedded_betting_ad' };
+    }
 
     for (const tagRegex of BETTING_RELEASE_TAGS) {
       if (tagRegex.test(combined)) {

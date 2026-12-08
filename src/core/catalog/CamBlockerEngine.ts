@@ -12,6 +12,7 @@
 
 import { ContentItem } from '../../../types';
 import { theatricalFilterService } from './theatricalFilterService';
+import { evaluateSourceQualityEligibility } from '../quality/mediaQualityPolicy';
 
 export interface CamEvaluationResult {
   isCam: boolean;
@@ -21,80 +22,38 @@ export interface CamEvaluationResult {
 }
 
 export class CamBlockerEngine {
-  // Padrões canônicos de gravações de sala de cinema
-  private static readonly CAM_PATTERNS = [
-    /\bcam\b/i,
-    /\bhd-?cam\b/i,
-    /\bcam-?rip\b/i,
-    /\bcamrip\b/i,
-    /\btelesync\b/i,
-    /\btele-?sync\b/i,
-    /\bhd-?ts\b/i,
-    /\bhdts\b/i,
-    /\btele-?cine\b/i,
-    /\btelecine\b/i,
-    /\b\d+p\s*tc\b/i,
-    /\b\d+p\s*ts\b/i,
-    /\bdvdscr\b/i,
-    /\bscreener\b/i,
-    /\bdvd-?screener\b/i,
-    /\bcinema-?rip\b/i,
-    /\btheater-?rip\b/i,
-    /\btheatre-?rip\b/i,
-    /\bline-?audio\b/i,
-    /\bmic-?audio\b/i,
-    /\bdirect-?mic\b/i,
-    /\bworkprint\b/i,
-    /\bcinemax-?cam\b/i,
-    /\bc1nem4\b/i,
-    /\bhive-?cm8\b/i,
-    /\bcam-?latino\b/i,
-    /\bcam-?legendado\b/i,
-    /\bcam-?dublado\b/i,
-    /\bgravado-?no-?cinema\b/i,
-    /\bfilme-?de-?cinema\b/i,
-    /\bcinema\s*hd\b/i,
-    /\bqualidade\s*cinema\b/i
-  ];
-
   /**
-   * Avalia uma fonte de vídeo contra evidências de gravação de cinema.
+   * Avalia uma fonte de vídeo contra evidências de gravação de cinema usando a política central unificada.
    */
-  public static evaluateStream(stream: { name?: string; title?: string; url?: string; quality?: string }, targetItem?: ContentItem): CamEvaluationResult {
-    const sName = stream.name || '';
-    const sTitle = stream.title || '';
-    const sUrl = stream.url || '';
-    const combined = `${sName} ${sTitle} ${sUrl}`.toLowerCase();
+  public static evaluateStream(
+    stream: { name?: string; title?: string; description?: string; url?: string; quality?: string; behaviorHints?: any; providerId?: string },
+    targetItem?: ContentItem
+  ): CamEvaluationResult {
+    const qualityEval = evaluateSourceQualityEligibility(stream, {
+      targetTitle: targetItem?.title,
+      originalTitle: targetItem?.originalTitle,
+      mediaType: targetItem?.type === 'FILME' || targetItem?.mediaFormat === 'movie' ? 'movie' : undefined
+    });
 
-    const matchedSignatures: string[] = [];
-
-    // 1. CHECAGEM TEXTUAL DE ASSINATURAS DE CAM
-    for (const pattern of this.CAM_PATTERNS) {
-      if (pattern.test(combined)) {
-        matchedSignatures.push(pattern.source);
-      }
-    }
-
-    if (matchedSignatures.length > 0) {
+    if (qualityEval.isProhibitedCam || qualityEval.isEmbeddedAd || qualityEval.isTrailerOrSample) {
       return {
         isCam: true,
-        confidence: 'DEFINITIVE',
-        reason: `Rejeitado: assinatura de gravação de cinema detectada (${matchedSignatures[0]})`,
-        matchedSignatures
+        confidence: qualityEval.rejectionCode === 'THEATER_MIC_AUDIO' ? 'HIGH' : 'DEFINITIVE',
+        reason: qualityEval.reason || 'Rejeitado: gravação de cinema ou fonte proibida detectada',
+        matchedSignatures: qualityEval.matchedSignatures
       };
     }
 
-    // 2. CHECAGEM DE SINAIS DE ÁUDIO GRAVADO EM SALA (MIC / AMBIENTE)
-    if (/\b(mic|line\s*in|audio\s*de\s*cinema|gravado\s*em\s*sala)\b/i.test(`${sTitle} ${sName}`)) {
+    if (qualityEval.sourceOrigin === 'suspect_theatrical') {
       return {
         isCam: true,
-        confidence: 'HIGH',
-        reason: 'Rejeitado: áudio de microfone de cinema detectado',
-        matchedSignatures: ['mic_audio']
+        confidence: 'SUSPECT',
+        reason: qualityEval.reason || 'Rejeitado preventivamente: fonte teatral não verificada',
+        matchedSignatures: qualityEval.matchedSignatures
       };
     }
 
-    // 3. Filmes sem estreia continuam indisponíveis; estar em cartaz não caracteriza CAM.
+    // Filmes sem estreia continuam indisponíveis; obras já lançadas seguem validação digital estrita.
     if (targetItem) {
       const isRestricted = theatricalFilterService.isKnownUnreleasedOrTheatrical(targetItem) || !theatricalFilterService.isMovieAllowedSync(targetItem);
       if (isRestricted) {
@@ -117,7 +76,10 @@ export class CamBlockerEngine {
   /**
    * Atalho booleano rápido para verificar se uma fonte é CAM.
    */
-  public static isCamStream(stream: { name?: string; title?: string; url?: string; quality?: string }, targetItem?: ContentItem): boolean {
+  public static isCamStream(
+    stream: { name?: string; title?: string; description?: string; url?: string; quality?: string; behaviorHints?: any; providerId?: string },
+    targetItem?: ContentItem
+  ): boolean {
     return this.evaluateStream(stream, targetItem).isCam;
   }
 }

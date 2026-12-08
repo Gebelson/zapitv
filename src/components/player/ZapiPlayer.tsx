@@ -43,7 +43,14 @@ import { pipService } from '../../core/pip/pipService';
 import { classifyPlaybackError, mediaLoadingTracker, sanitizePlaybackReason } from '../../core/tracking/mediaLoadingTracker';
 import { createPlaybackConfirmationState, observePlayback } from '../../core/tracking/playbackConfirmation';
 import { mediaSourceValidationService } from '../../core/providers/mediaSourceValidationService';
-import { reportSourceEvidence, sourceReference, startSourceEvidence } from '../../core/providers/sourceMemory';
+import { reportSourceEvidence, sourceReference, startSourceEvidence, sourceContinuityStore } from '../../core/providers/sourceMemory';
+import {
+  computeEffectiveResolutionHeight,
+  evaluateRuntimeMediaIntegrity,
+  evaluateSourceQualityEligibility
+} from '../../core/quality/mediaQualityPolicy';
+import { deviceCapabilityDetector } from '../../core/stream-engine/deviceCapabilityDetector';
+import { diagnosticService } from '../../core/catalog/DiagnosticService';
 import { audioSelectionManager, AudioOption } from '../../core/audio/audioSelectionManager';
 import { decideTvStallAction, playbackOptimizerService } from '../../core/playback/PlaybackOptimizerService';
 import { mediaAvailabilityIndex } from '../../core/catalog/MediaAvailabilityIndex';
@@ -249,6 +256,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const isMountedRef = useRef<boolean>(true);
+  const isPlayerClosingRef = useRef<boolean>(false);
 
   // Estado e monitoramento de Tela Cheia e Orientação Mobile
   const [mobileState, setMobileState] = useState<MobileFullscreenState>(() => mobileFullscreenService.getState());
@@ -345,6 +353,10 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [hasError, setHasError] = useState(false);
+  const hasErrorRef = useRef(false);
+  useEffect(() => {
+    hasErrorRef.current = hasError;
+  }, [hasError]);
   const [errorMessage, setErrorMessage] = useState('');
 
   // Transmissão do Host via WebRTC (Watch Party)
@@ -386,7 +398,9 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
 
   // Continuidade de reprodução entre trocas de stream, qualidade, áudio e recarga de página
   const targetResumeTimeRef = useRef<number>(0);
+  const savedDurationRef = useRef<number>(0);
   const isInitialTimeAppliedRef = useRef<boolean>(false);
+  const resumeSeekConfirmedRef = useRef<boolean>(true);
   const lastRestoredContentKeyRef = useRef<string | null>(null);
   const validatedStreamUrlsRef = useRef<Set<string>>(new Set());
   const itemRef = useRef(item);
@@ -1747,24 +1761,38 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
       }
     }
 
+    savedDurationRef.current = dur > 0 ? dur : 0;
     if (savedTime > 2 && (dur <= 0 || savedTime < dur - 15)) {
       targetResumeTimeRef.current = savedTime;
-      // Se o elemento de vídeo já possuir metadados carregados, aplica imediatamente
+      resumeSeekConfirmedRef.current = false;
+      // Se o elemento de vídeo já possuir metadados carregados, aplica somente após validar compatibilidade de duração
       if (videoRef.current && videoRef.current.readyState >= 1) {
-        try {
-          videoRef.current.currentTime = savedTime;
-          isInitialTimeAppliedRef.current = true;
-          targetResumeTimeRef.current = 0;
-        } catch {
-          // ignore
+        const vDur = videoRef.current.duration;
+        const durationCompatible = !(
+          savedDurationRef.current >= 120 &&
+          Number.isFinite(vDur) &&
+          vDur > 0 &&
+          Math.abs(vDur - savedDurationRef.current) / savedDurationRef.current > 0.08 &&
+          Math.abs(vDur - savedDurationRef.current) > 90
+        );
+        const withinBounds = !Number.isFinite(vDur) || vDur <= 0 || savedTime < vDur - 15;
+        if (durationCompatible && withinBounds) {
+          try {
+            videoRef.current.currentTime = savedTime;
+            isInitialTimeAppliedRef.current = true;
+          } catch {
+            // ignore
+          }
         }
       }
     } else {
       targetResumeTimeRef.current = 0;
+      resumeSeekConfirmedRef.current = true;
     }
   }, [item?.id, initialSeason, initialEpisode, initialResumeTime]);
 
-  // Aplica com precisão a posição salva quando o player carrega ou troca de fonte/qualidade/áudio
+  // Aplica com precisão a posição salva quando o player carrega ou troca de fonte/qualidade/áudio,
+  // verificando compatibilidade de duração para jamais marcar 100% concluído em versão divergente!
   const applyTargetResumeTime = useCallback(() => {
     let target = targetResumeTimeRef.current;
     if (watchPartyService.isConnected && !watchPartyService.isHost()) {
@@ -1775,13 +1803,38 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
     }
     const video = videoRef.current;
     if (target > 0 && video && video.readyState >= 1) {
+      const vDur = video.duration;
+      const activeItem = itemRef.current;
+      const mediaType: 'movie' | 'series' | 'anime' =
+        activeItem?.type === ContentType.MOVIE || activeItem?.mediaFormat === 'movie'
+          ? 'movie'
+          : (activeItem?.type === ContentType.ANIME ? 'anime' : 'series');
+
+      if (Number.isFinite(vDur) && vDur > 0) {
+        const integrity = evaluateRuntimeMediaIntegrity({
+          mediaType,
+          videoWidth: video.videoWidth || 0,
+          videoHeight: video.videoHeight || 0,
+          durationSec: vDur,
+          previousConfirmed: savedDurationRef.current > 0 ? { observedDurationSec: savedDurationRef.current } : undefined,
+          isAdaptiveHls: Boolean(hlsRef.current)
+        });
+        if (!integrity.seekSafe || target >= vDur - 15) {
+          // Protege o progresso salvo contra corte diferente ou trailer curto — não salta para os créditos nem sobrescreve!
+          console.warn('[ZapiPlayer] Retomada preservada sem salto automático por divergência de duração/edição:', integrity.warnings);
+          return;
+        }
+      }
+
       try {
         if (Math.abs(video.currentTime - target) > 0.5) {
+          resumeSeekConfirmedRef.current = false;
           video.currentTime = target;
+        } else {
+          resumeSeekConfirmedRef.current = true;
+          targetResumeTimeRef.current = 0;
         }
         isInitialTimeAppliedRef.current = true;
-        // Consome targetResumeTimeRef imediatamente para eliminar seeks repetitivos em buffers subsequentes
-        targetResumeTimeRef.current = 0;
       } catch (e) {
         console.warn('Erro ao restaurar posição do vídeo:', e);
       }
@@ -1789,9 +1842,15 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   }, []);
 
 
-  const flushProgress = useCallback(() => {
-    // Protege contra sobrescrever o progresso do usuário caso o seek inicial ainda não tenha sido aplicado
-    if (!isInitialTimeAppliedRef.current && targetResumeTimeRef.current > 0) {
+  const flushProgress = useCallback((forceRemoteSync = false) => {
+    // Nunca sobrescreve progresso durante vinheta, erro, troca de fonte ou antes do seek inicial confirmar!
+    if (isPlayingIntroRef.current || hasErrorRef.current || isSwitchingStreamRef.current) {
+      return;
+    }
+    if ((!isInitialTimeAppliedRef.current || !resumeSeekConfirmedRef.current) && targetResumeTimeRef.current > 0) {
+      return;
+    }
+    if (!isMediaReadyRef.current && !playbackConfirmationRef.current.confirmed && latestProgressRef.current.currentTime <= 0) {
       return;
     }
 
@@ -1804,7 +1863,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
       : latestProgressRef.current.duration;
 
     // Se o vídeo estiver nos primeiros 2s mas o targetResumeTime era > 5s e o seek ainda não concluiu, não salva 0s
-    if (cur < 2 && targetResumeTimeRef.current > 5 && !isInitialTimeAppliedRef.current) {
+    if (cur < 2 && targetResumeTimeRef.current > 5 && (!isInitialTimeAppliedRef.current || !resumeSeekConfirmedRef.current)) {
       return;
     }
 
@@ -1819,7 +1878,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
         duration: dur,
         percentage: Math.round((cur / dur) * 100),
         updatedAt: new Date().toISOString()
-      });
+      }, { forceRemoteSync });
 
       if (onUpdatePlaybackPosition) {
         onUpdatePlaybackPosition(cur);
@@ -2158,10 +2217,14 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   }, [isBroadcastHost, isMediaReady, showNonDubbedPrompt, onNextEpisode, startIntroIfReady]);
 
   const handlePlayerClose = useCallback(() => {
+    // Salva progresso com flush remoto ANTES de encerrar vídeo, e ativa trava de encerramento voluntário
+    // para que removeAttribute('src') + load() JAMAIS disparem onError/handleStreamFallback nem envenenem a fonte HD!
+    flushProgress(true);
+    isPlayerClosingRef.current = true;
+    isMountedRef.current = false;
     if (watchPartyService.isHost()) {
       watchPartyService.stopHostBroadcast();
     }
-    flushProgress();
     if (playbackSessionId) {
       playbackSessionService.endSession(playbackSessionId);
     } else {
@@ -2211,6 +2274,8 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
   // Limpeza profunda garantida ao desmontar o componente do player
   useEffect(() => {
     return () => {
+      isPlayerClosingRef.current = true;
+      isMountedRef.current = false;
       mobileFullscreenService.exitMobileFullscreen().catch(() => {});
       if (watchPartyService.isHost()) {
         watchPartyService.stopHostBroadcast();
@@ -2574,7 +2639,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
 
   // Instant Fallback Algorithm (<50ms)
   const handleStreamFallback = useCallback((reason: string) => {
-    if (!isMountedRef.current) return;
+    if (isPlayerClosingRef.current || !isMountedRef.current) return;
     if (allSourcesFailed) return;
     if (startupTimedOutRef.current) return;
     if (isLoadingStreams) return;
@@ -2588,6 +2653,14 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
     const classifiedCause = classifyCanonicalPlaybackCause(reason);
     if (loadingTraceId) mediaLoadingTracker.recordEvent(loadingTraceId, 'SOURCE_VALIDATION',
       'ZapiPlayer', 'FAILED', undefined, classifiedCause, sanitizePlaybackReason(reason));
+    diagnosticService.recordPlaybackDecision({
+      sessionId: playbackSessionId || undefined,
+      canonicalId: itemRef.current?.id || 'unknown',
+      providerId: currentStream?.providerId,
+      eventType: wasPlaybackConfirmed ? 'runtime_failed' : 'startup_failed',
+      validationResult: classifiedCause,
+      reason: sanitizePlaybackReason(reason) || 'Troca automática de fonte'
+    });
     
     // Marca a fonte como temporariamente problemática (quarentena transitória com TTL de 15m)
     if (currentStream?.url) {
@@ -2628,11 +2701,14 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
       return;
     }
     const evidence = sourceEvidenceRef.current;
-    if (evidence && !evidence.reported && navigator.onLine &&
-        /decodific|não corresponde à obra|fonte isolada|domínio na lista|propaganda embutida|arquivo de vídeo inválido|HTTP 40[34]/i.test(reason)) {
+    const isExpiredAuthErr = /\b(?:401|403|410)\b|expirad|expired|token|http_auth/i.test(reason);
+    if (evidence && !evidence.reported && navigator.onLine && !isExpiredAuthErr &&
+        /decodific|não corresponde à obra|fonte isolada|domínio na lista|propaganda embutida|arquivo de vídeo inválido|HTTP 404/i.test(reason)) {
       evidence.reported = true;
       evidence.ticket.then(ticket => {
-        if (ticket) reportSourceEvidence(ticket, evidence.playingAt === null ? 'startup_failure' : 'playback_failure');
+        if (ticket) reportSourceEvidence(ticket, evidence.playingAt === null ? 'startup_failure' : 'playback_failure', {
+          failureCategory: classifiedCause
+        });
       });
     }
     triedIndicesRef.current.add(selectedStreamIndex);
@@ -2657,10 +2733,16 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
     const requiredLanguage = activeAudioId?.startsWith('stream-')
       ? activeAudioId.slice('stream-'.length) : currentLanguage;
 
-    // Garante que o fallback considere APENAS fontes tecnicamente reproduzíveis e sem quarentena
+    // Garante que o fallback considere APENAS fontes elegíveis (anti-CAM), tecnicamente reproduzíveis e sem quarentena
     const remaining = streams
       .map((s, idx) => ({ s, idx }))
       .filter(({ s, idx }) => !triedIndicesRef.current.has(idx) &&
+        evaluateSourceQualityEligibility(s, {
+          targetTitle: activeItem?.title,
+          originalTitle: activeItem?.originalTitle,
+          mediaType: activeItem?.type === ContentType.MOVIE || activeItem?.mediaFormat === 'movie'
+            ? 'movie' : (activeItem?.type === ContentType.ANIME ? 'anime' : 'series')
+        }).eligible &&
         !isSourceTemporarilyProblematic(s.url || '') &&
         isSourceTechnicallyPlayable(s) &&
         sourceConfidenceEngine.evaluate(s, canonicalIdentity).isMatch &&
@@ -2668,7 +2750,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
           ? audioSelectionManager.inspectStreamAudioLanguage(s, originalLanguage) === requiredLanguage
           : true));
 
-    // Se as fontes no idioma específico esgotarem, tenta silenciosamente outras fontes válidas da MESMA obra
+    // Se as fontes no idioma específico esgotarem, tenta silenciosamente outras fontes válidas da MESMA obra (JAMAIS CAM!)
     let nextCandidate = remaining[0];
     let isLanguageFallback = false;
     if (!nextCandidate) {
@@ -2676,6 +2758,12 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
       const anyRemaining = streams
         .map((s, idx) => ({ s, idx }))
         .filter(({ s, idx }) => !triedIndicesRef.current.has(idx) &&
+          evaluateSourceQualityEligibility(s, {
+            targetTitle: activeItem?.title,
+            originalTitle: activeItem?.originalTitle,
+            mediaType: activeItem?.type === ContentType.MOVIE || activeItem?.mediaFormat === 'movie'
+              ? 'movie' : (activeItem?.type === ContentType.ANIME ? 'anime' : 'series')
+          }).eligible &&
           !isSourceTemporarilyProblematic(s.url || '') &&
           isSourceTechnicallyPlayable(s) &&
           sourceConfidenceEngine.evaluate(s, canonicalIdentity).isMatch);
@@ -2946,6 +3034,18 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
       console.warn('[ZapiPlayer] Erro na verificação canônica do stream:', idErr);
     }
 
+    // -1. Portão eliminatório de qualidade / anti-CAM / propaganda embutida (nunca reproduzir gravação de cinema!)
+    const preflightQuality = evaluateSourceQualityEligibility(currentStream, {
+      targetTitle: activeItem?.title,
+      originalTitle: activeItem?.originalTitle,
+      mediaType: activeItem?.type === ContentType.MOVIE || activeItem?.mediaFormat === 'movie'
+        ? 'movie' : (activeItem?.type === ContentType.ANIME ? 'anime' : 'series')
+    });
+    if (!preflightQuality.eligible) {
+      handleStreamFallbackRef.current(preflightQuality.reason || 'Fonte rejeitada pela política anti-CAM.');
+      return;
+    }
+
     // 0. Quarentena de integridade de conteúdo e termos adultos
     const quarantine = streamQuarantineService.evaluateQuarantine(currentStream, activeItem?.title);
     if (quarantine.isQuarantined) {
@@ -2978,9 +3078,11 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
 
     let isMounted = true;
     streamValidator.validateStream(currentStream, 6000).then((res) => {
-      if (!isMounted) return;
-      // Falhas definitivas: motor Stremio ausente, erros de servidor (502, 503), erros de cliente (401, 403, 404, 410) ou páginas HTML
-      if (!res.valid && (res.requiresEngine || res.isParked || [401, 403, 404, 410, 500, 502, 503].includes(res.status || 0) || /resposta html/i.test(res.reason || ''))) {
+      // NUNCA interromper reprodução que já está pronta/confirmada no navegador nem durante fechamento voluntário!
+      if (!isMounted || isPlayerClosingRef.current || isMediaReadyRef.current || playbackConfirmationRef.current.confirmed) return;
+      // Somente falhas definitivas inequívocas do lado do servidor (parked, motor local ausente, 404/410 ou HTML explícito).
+      // HTTP 403/5xx do IP do servidor não podem envenenar o player do navegador (ex: FrostStream/CDNs por IP/Referer).
+      if (!res.valid && (res.requiresEngine || res.isParked || res.status === 404 || res.status === 410 || /resposta html/i.test(res.reason || ''))) {
         handleStreamFallbackRef.current(res.reason || 'A fonte não retornou um arquivo de vídeo válido.');
       }
     }).catch(() => {});
@@ -3833,7 +3935,7 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
 
       handleUserActivity();
 
-      if (e.ctrlKey && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
+      if (import.meta.env.DEV && e.ctrlKey && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
         e.preventDefault();
         setShowDevDiagnostics(prev => !prev);
         return;
@@ -4771,23 +4873,74 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
                       Date.now() - evidence.playingAt >= 15_000 &&
                       cur - (evidence.positionAt || 0) >= 15) {
                     evidence.reported = true;
-                    const actualQuality = video.videoHeight >= 2160 ? '4K' : video.videoHeight >= 1080 ? '1080p'
-                      : video.videoHeight >= 720 ? '720p' : video.videoHeight >= 480 ? '480p' : undefined;
+                    const effRes = computeEffectiveResolutionHeight(video.videoWidth, video.videoHeight);
+                    const actualQuality = effRes.label || undefined;
+                    const observedDurationSec = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : undefined;
                     const actualTrack = hlsRef.current?.audioTracks?.[hlsRef.current.audioTrack];
                     const trackLang = actualTrack?.lang?.toLowerCase();
                     const audioLanguage = /^(pt|por|pob|bra)/.test(trackLang || '') || hasDynamicallyConfirmedPtBr
                       ? 'pt-BR' : /^(en|eng)/.test(trackLang || '') ? 'en'
                       : /^(ja|jpn)/.test(trackLang || '') ? 'ja'
                       : /^(es|spa)/.test(trackLang || '') ? 'es' : undefined;
+                    const hlsTrackNames = (hlsRef.current?.audioTracks || [])
+                      .map((t: any) => String(t?.lang || t?.name || '').trim())
+                      .filter(Boolean);
+                    const activeItem = itemRef.current;
+                    const mediaType: 'movie' | 'series' | 'anime' =
+                      activeItem?.type === ContentType.MOVIE || activeItem?.mediaFormat === 'movie'
+                        ? 'movie' : (activeItem?.type === ContentType.ANIME ? 'anime' : 'series');
+                    const canonId = canonicalIdentityService.buildIdentity(activeItem, {
+                      season: initialSeason,
+                      episode: initialEpisode
+                    }).canonicalId;
+                    const recordedVersion = currentStream && canonId
+                      ? sourceContinuityStore.recordConfirmedVersion(
+                          {
+                            canonicalId: canonId,
+                            mediaType,
+                            season: initialSeason || 0,
+                            episode: initialEpisode || 0,
+                          },
+                          currentStream,
+                          {
+                            observedWidth: video.videoWidth,
+                            observedHeight: effRes.height || video.videoHeight,
+                            observedDurationSec,
+                            observedAudioLanguage: audioLanguage,
+                            observedAudioTracks: hlsTrackNames.length > 0 ? hlsTrackNames : undefined,
+                            deviceProfileKey: deviceCapabilityDetector.detect().profileKey,
+                            targetTitle: activeItem?.title,
+                            originalTitle: activeItem?.originalTitle,
+                          }
+                        )
+                      : null;
                     evidence.ticket.then(ticket => {
                       if (ticket) reportSourceEvidence(ticket, 'success', {
                         startupMs: evidence.playingAt! - evidence.selectedAt,
-                        audioLanguage, quality: actualQuality,
+                        audioLanguage,
+                        quality: actualQuality,
+                        observedHeight: effRes.height || video.videoHeight || undefined,
+                        observedDurationSec,
+                        releaseTier: recordedVersion?.releaseTier,
+                        canonicalId: canonId || undefined,
                       });
+                    });
+                    diagnosticService.recordPlaybackDecision({
+                      sessionId: playbackSessionId || undefined,
+                      canonicalId: canonId || activeItem?.id || 'unknown',
+                      providerId: currentStream?.providerId,
+                      sourceRef: recordedVersion?.sourceRef,
+                      sourceFingerprint: recordedVersion?.sourceFingerprint,
+                      eventType: 'playback_confirmed',
+                      qualityClassification: recordedVersion?.releaseTier || actualQuality || 'unknown',
+                      validationResult: 'confirmed_15s',
+                      ttffMs: evidence.playingAt! - evidence.selectedAt,
+                      reason: `Reprodução confirmada (${actualQuality || 'resolução observada'}, ${observedDurationSec || 0}s)`
                     });
                   }
                 }
-                if (targetResumeTimeRef.current > 0 && Math.abs(cur - targetResumeTimeRef.current) <= 2) {
+                if (targetResumeTimeRef.current > 0 && Math.abs(cur - targetResumeTimeRef.current) <= 3) {
+                  resumeSeekConfirmedRef.current = true;
                   targetResumeTimeRef.current = 0;
                 }
 
@@ -4836,6 +4989,10 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
               audioCheckTicksRef.current = 0;
               if (videoRef.current) {
                 const cur = videoRef.current.currentTime;
+                if (targetResumeTimeRef.current > 0 && Math.abs(cur - targetResumeTimeRef.current) <= 3) {
+                  resumeSeekConfirmedRef.current = true;
+                  targetResumeTimeRef.current = 0;
+                }
                 lastPlaybackPositionRef.current = cur;
                 setCurrentTime(cur);
                 if (videoRef.current.readyState >= 3) {
@@ -4905,8 +5062,9 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
               console.warn('[ZapiPlayer] Transferência do vídeo estagnada (stalled)');
             }}
             onError={(e) => {
-              if (!isMountedRef.current || !currentStream?.url) return;
               const video = videoRef.current;
+              // Ignora qualquer erro sintético disparado durante fechamento voluntário ou após remoção do atributo src
+              if (isPlayerClosingRef.current || !isMountedRef.current || !currentStream?.url || !video?.getAttribute('src')) return;
               if (isTvPlayback) playbackOptimizerService.recordTvPlaybackEvent(`media_error_${video?.error?.code || 0}`);
               // Erro com código 1 é MEDIA_ERR_ABORTED (gerado naturalmente por cancelamento de requisição durante seek)
               if (video?.error?.code === 1) {
@@ -4930,6 +5088,9 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
                 sourceEvidenceRef.current.positionAt = null;
               }
               setIsPlaying(false);
+              if (!isPlayerClosingRef.current && !isSeekingRef.current && !isPlayingIntroRef.current) {
+                flushProgress(true);
+              }
               if (
                 (watchPartyService.isHost() || watchPartyService.canLocalControl('canPlayPause')) &&
                 !isHandlingRemoteSyncRef.current &&
@@ -4945,6 +5106,9 @@ export const ZapiPlayer: React.FC<ZapiPlayerProps> = ({
             }}
             onEnded={() => {
               setIsPlaying(false);
+              if (!isPlayerClosingRef.current && !isSeekingRef.current && !isPlayingIntroRef.current) {
+                flushProgress(true);
+              }
               if (autoPlayEnabled && !isAutoPlayCancelled && nextEpisodeInfo && onNextEpisode && !isLoadingStreams) {
                 if (!hasAutoAdvancedRef.current) {
                   hasAutoAdvancedRef.current = true;

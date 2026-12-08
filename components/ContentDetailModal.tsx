@@ -28,6 +28,8 @@ import { smartStreamOrchestrator } from '../src/core/stream-engine';
 import { watchPartyService } from '../src/core/watchparty/WatchPartyService';
 import { uiSoundService } from '../src/core/audio/uiSoundService';
 import { getRememberedSources, prioritizeRememberedSources, RememberedSource } from '../src/core/providers/sourceMemory';
+import { clearProblematicSources, isSourcePlayableHere } from '../src/core/providers/sourceReadiness';
+import { evaluateSourceQualityEligibility } from '../src/core/quality/mediaQualityPolicy';
 import { useTvFocusable } from '../src/core/tv/useTvFocusable';
 import { tvModeService } from '../src/core/tv/tvModeService';
 import { tvNavigationManager } from '../src/core/tv/tvNavigationManager';
@@ -472,23 +474,14 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
             onProgressiveStreams: (progressive) => {
               if (prefetchGenerationRef.current !== gen || abortController.signal.aborted) return;
               if (prefetchedSourcesRef.current?.targetKey === targetKey) {
+                // Armazena streams parciais sem congelar status='resolved' antes dos provedores HD completarem!
                 prefetchedSourcesRef.current.streams = progressive;
-                prefetchedSourcesRef.current.status = 'resolved';
               }
             }
           }
         );
         if (prefetchGenerationRef.current !== gen || abortController.signal.aborted) return [];
 
-        // Validação leve em segundo plano das 3 primeiras fontes sem baixar vídeo
-        if (streams && streams.length > 0) {
-          const topCandidates = streams.slice(0, 3);
-          for (const cand of topCandidates) {
-            if (cand?.url) {
-              streamValidator.validateStream(cand, 2500).catch(() => {});
-            }
-          }
-        }
         return streams;
       } catch {
         return [];
@@ -503,10 +496,11 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     };
 
     promise.then((streams) => {
-      if (prefetchGenerationRef.current === gen && prefetchedSourcesRef.current?.targetKey === targetKey) {
+      if (prefetchGenerationRef.current === gen && !abortController.signal.aborted && prefetchedSourcesRef.current?.targetKey === targetKey) {
         prefetchedSourcesRef.current.streams = streams;
         prefetchedSourcesRef.current.status = 'resolved';
-        setResolvedStreams(streams);
+        // Só atualiza resolvedStreams se o player ainda NÃO estiver reproduzindo (jamais interromper playback ativo!)
+        setResolvedStreams(prev => (prev.length > 0 ? prev : streams));
       }
     }).catch(() => {
       if (prefetchGenerationRef.current === gen && prefetchedSourcesRef.current?.targetKey === targetKey) {
@@ -589,6 +583,8 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     uiSoundService.play('detailClose');
     playbackRequestIdRef.current++;
     cancelAllPendingRequests();
+    // Limpa prefetch da sessão fechada para que a reabertura sempre recupere/revalide a versão confirmada com tokens frescos
+    prefetchedSourcesRef.current = null;
     resetEmbedFallback();
     if (engineRequestIdRef.current) {
       smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Modal fechado pelo usuário');
@@ -644,6 +640,8 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     mobileFullscreenService.exitMobileFullscreen({ force: true }).catch(() => {});
     playbackRequestIdRef.current++;
     cancelAllPendingRequests();
+    // Limpa prefetch da sessão fechada para que a reabertura sempre recupere/revalide a versão confirmada com tokens frescos
+    prefetchedSourcesRef.current = null;
     resetEmbedFallback();
     if (engineRequestIdRef.current) {
       smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Player encerrado pelo usuário');
@@ -711,10 +709,27 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleClose, isPlaying, showFeedbackModal, showWatchPartyModal]);
 
-  // Sincronização com o botão Voltar do navegador caso saia da rota de assistir sem fechar o modal
+  const wasOnWatchRouteRef = useRef<boolean>(parseWatchRoute(location.pathname).isWatch);
+
+  // Sincronização com o botão Voltar do navegador caso saia da rota de assistir sem fechar o modal.
+  // Só dispara em transição real de rota watch -> não-watch (evita cancelar startPlayback durante
+  // o render urgente de setIsPlaying(true) antes de navigate('/assistir/...') concluir via startTransition).
   useEffect(() => {
     const isWatch = parseWatchRoute(location.pathname).isWatch;
-    if (!isWatch && isPlaying && !playerOnly) {
+    const leftWatchRoute = wasOnWatchRouteRef.current && !isWatch;
+    wasOnWatchRouteRef.current = isWatch;
+    if (leftWatchRoute && isPlaying && !playerOnly) {
+      playbackRequestIdRef.current++;
+      cancelAllPendingRequests();
+      prefetchedSourcesRef.current = null;
+      if (engineRequestIdRef.current) {
+        smartStreamOrchestrator.disposeSession(engineRequestIdRef.current, 'Navegação de retorno do navegador');
+        engineRequestIdRef.current = '';
+        setEngineRequestId('');
+      }
+      if (loadingTraceIdRef.current) {
+        mediaLoadingTracker.endTrace(loadingTraceIdRef.current, 'CANCELLED');
+      }
       resetEmbedFallback();
       setIsPlaying(false);
       setResolvedStreams([]);
@@ -727,7 +742,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
       }
       setPlaybackSessionId('');
     }
-  }, [location.pathname, isPlaying, playerOnly, playbackSessionId]);
+  }, [location.pathname, isPlaying, playerOnly, playbackSessionId, cancelAllPendingRequests, resetEmbedFallback]);
 
   useEffect(() => {
     document.body.style.overflow = 'hidden';
@@ -1068,10 +1083,22 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
       if (identity.canonicalId) mediaLoadingTracker.recordEvent(traceId, 'CANONICAL_ID_RESOLVED', 'canonicalIdentityService');
     } catch { /* Telemetria não pode interromper a reprodução. */ }
 
-    // ETAPA 2: Verifica se já temos fontes pré-resolvidas em cache da etapa 1
+    // Cancela qualquer prefetch em voo antes de iniciar a sessão oficial de reprodução (evita substituição tardia)
+    if (prefetchAbortControllerRef.current) {
+      try { prefetchAbortControllerRef.current.abort(); } catch {}
+      prefetchAbortControllerRef.current = null;
+    }
+
+    // ETAPA 2: Verifica se já temos fontes pré-resolvidas em cache da etapa 1 (sempre revalidando anti-CAM + prontidão)
     const prefetched = prefetchedSourcesRef.current;
     const identityForPrefetch = canonicalIdentityService.buildIdentity(currentTargetItem, epParams);
     const validPrefetchedStreams = (prefetched?.streams || []).filter(s =>
+      evaluateSourceQualityEligibility(s, {
+        targetTitle: currentTargetItem.title,
+        originalTitle: currentTargetItem.originalTitle,
+        mediaType: hasEpisodes ? (currentTargetItem.type === ContentType.ANIME ? 'anime' : 'series') : 'movie'
+      }).eligible &&
+      isSourcePlayableHere(s) &&
       sourceConfidenceEngine.evaluate(s, identityForPrefetch).isMatch
     );
     const hasReadyPrefetch = prefetched && 
@@ -1119,16 +1146,36 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
     try {
       let progressiveStreamsFound: StremioStream[] = [];
       const playbackCanonicalIdentity = canonicalIdentityService.buildIdentity(currentTargetItem, epParams);
+      const mergePreservingActiveHead = (prev: StremioStream[], incoming: StremioStream[]): StremioStream[] => {
+        if (prev.length === 0) return incoming;
+        // Requisito 41: fontes tardias NUNCA podem substituir o índice 0 ativo durante reprodução/carregamento!
+        const activeHead = prev[0];
+        const seen = new Set<string>(activeHead?.url ? [activeHead.url] : []);
+        const tail: StremioStream[] = [];
+        for (const s of [...prev.slice(1), ...incoming]) {
+          if (!s?.url || seen.has(s.url)) continue;
+          seen.add(s.url);
+          tail.push(s);
+        }
+        return [activeHead, ...tail];
+      };
+
       const handleProgressive = (progressive: StremioStream[]) => {
         if (currentRequestId !== playbackRequestIdRef.current || playbackAbort.signal.aborted) return;
         if (progressive && progressive.length > 0) {
           const verifiedPlayable = progressive.filter(s =>
             !s.isTorrent && !s.url?.includes('127.0.0.1:11470') && !s.url?.includes('localhost:11470') &&
+            evaluateSourceQualityEligibility(s, {
+              targetTitle: currentTargetItem.title,
+              originalTitle: currentTargetItem.originalTitle,
+              mediaType: hasEpisodes ? (currentTargetItem.type === ContentType.ANIME ? 'anime' : 'series') : 'movie'
+            }).eligible &&
+            isSourcePlayableHere(s) &&
             sourceConfidenceEngine.evaluate(s, playbackCanonicalIdentity).isMatch
           );
           if (verifiedPlayable.length > 0) {
             progressiveStreamsFound = verifiedPlayable;
-            setResolvedStreams(verifiedPlayable);
+            setResolvedStreams(prev => mergePreservingActiveHead(prev, verifiedPlayable));
             setIsLoadingStreams(false);
             mediaLoadingTracker.transition(traceId, 'BUFFERING', {
               streamCount: verifiedPlayable.length,
@@ -1167,6 +1214,12 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
         ? verificationResult.streams
         : (progressiveStreamsFound.length > 0 ? progressiveStreamsFound : []);
       const streams = rawCandidates.filter(s =>
+        evaluateSourceQualityEligibility(s, {
+          targetTitle: currentTargetItem.title,
+          originalTitle: currentTargetItem.originalTitle,
+          mediaType: hasEpisodes ? (currentTargetItem.type === ContentType.ANIME ? 'anime' : 'series') : 'movie'
+        }).eligible &&
+        isSourcePlayableHere(s) &&
         sourceConfidenceEngine.evaluate(s, playbackCanonicalIdentity).isMatch
       );
 
@@ -1179,7 +1232,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           status: 'resolved'
         };
 
-        setResolvedStreams(streams);
+        setResolvedStreams(prev => mergePreservingActiveHead(prev, streams));
         if (hasEpisodes && epParams) {
           episodeAvailabilityService.recordEpisodeSourceFound(
             currentTargetItem.id,
@@ -1419,6 +1472,10 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
 
   const handleAllSourcesExhausted = useCallback(() => {
     if (embedFallbackStageRef.current !== 'idle') return;
+    // Requisito 43: NUNCA acionar player alternativo em falha transitória/inconclusiva!
+    if (verificationState === 'INCONCLUSIVE' || verificationState === 'SEARCHING' || verificationState === 'RETRYING') {
+      return;
+    }
     const reqId = playbackRequestIdRef.current;
     if (embedFallbackAbortRef.current) {
       try { embedFallbackAbortRef.current.abort(); } catch {}
@@ -1441,6 +1498,19 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
       ? loadedSeasonEpisodes.find((e) => e.number === epParams.episode) || null
       : null;
 
+    const lastDiag = sourceVerificationService.getLastDiagnosticLog();
+    const allConventionalBlockedAsCam = Boolean(
+      lastDiag &&
+      lastDiag.approvedStreamsCount === 0 &&
+      (
+        (lastDiag.camRejectedCount ?? 0) > 0 ||
+        (
+          lastDiag.rejectedStreams.length > 0 &&
+          lastDiag.rejectedStreams.every(r => /cam|cinema|telesync|telecine|screener/i.test(r.reason || ''))
+        )
+      )
+    );
+
     evaluateEmbedMoviesFallback(item, epParams, {
       signal: controller.signal,
       authorizationContext: {
@@ -1452,6 +1522,8 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
           hasEpisodes && loadedSeasonEpisodes.length > 0
             ? loadedSeasonEpisodes.map((e) => e.number)
             : undefined,
+        verificationState,
+        allConventionalBlockedAsCam,
       },
     })
       .then((result) => {
@@ -1472,7 +1544,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
         setEmbedFallbackStage('idle');
         setEmbedDescriptor(null);
       });
-  }, [availableSeasons, currentEpisodeParams, currentSeason, episodes, hasEpisodes, item]);
+  }, [availableSeasons, currentEpisodeParams, currentSeason, episodes, hasEpisodes, item, verificationState]);
 
   const handleEmbedConsentBack = useCallback(() => {
     // Regra 8: retorna à página anterior sem jamais carregar o iframe
@@ -1516,6 +1588,7 @@ export const ContentDetailModal: React.FC<ContentDetailModalProps> = ({
               verificationState={verificationState}
               onRetrySources={() => {
                 resetEmbedFallback();
+                clearProblematicSources();
                 providerRegistry.invalidateCache(item);
                 prefetchedSourcesRef.current = null;
                 if (hasEpisodes && currentEpisodeParams) {

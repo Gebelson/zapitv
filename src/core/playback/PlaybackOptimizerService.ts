@@ -674,12 +674,14 @@ export class PlaybackOptimizerService {
     if (devStats) {
       const totalDev = devStats.confirmedStarts + devStats.failedStarts;
       if (totalDev > 0) {
+        // Suavização de Laplace: exige >= 3 amostras antes de penalidade severa para que 1 token expirado não derrube provedor HD
         const devSuccessRate = devStats.confirmedStarts / totalDev;
         if (devSuccessRate >= 0.80) score += 5000;
-        else if (devSuccessRate < 0.30) score -= 7000;
+        else if (totalDev >= 3 && devSuccessRate < 0.30) score -= 5000;
+        else if (devStats.failedStarts > devStats.confirmedStarts) score -= 1200;
 
         // Bonificação para provedores com início ultra-rápido no dispositivo
-        if (devStats.avgTtffMs < 1200) score += 3000;
+        if (devStats.confirmedStarts > 0 && devStats.avgTtffMs < 1200) score += 3000;
       }
     }
 
